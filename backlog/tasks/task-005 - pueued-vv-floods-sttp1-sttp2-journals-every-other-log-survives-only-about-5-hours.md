@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-11-14T14:24:00Z'
-updated_date: '2026-11-18T16:29:00Z'
+updated_date: '2026-11-29T17:36:00Z'
 labels: []
 dependencies: []
 priority: high
@@ -31,4 +31,6 @@ Found 2026-11-14 09:23 ET by the TARS/MO manager. pueued.service on sttp1 and st
 2026-11-18 11:26 ET (data-org manager): sttp2 / at 95% (46 GB free): /var/log/syslog 316 GB since 11-15 00:02 ET plus syslog.1 92 GB, almost all pueued -vv task-list dumps (193,104 of the last ~194k lines in 20 MB). Growth 172 KB/s measured over 60 s, about 1 MB/s average since 11-15. sttp1: syslog 94 GB + syslog.1 46 GB, / at 40%. Stopgap asked of Kevin (aqua c976e096161a): rsyslog filter dropping pueued lines, delete syslog.1.
 
 2026-11-18 11:28 ET: stopgap done on sttp2 with Kevin's OK (aqua c976e096161a): /etc/rsyslog.d/10-drop-pueued.conf drops pueued lines from syslog (journal still gets them); syslog.1 (92 GB) removed; / at 85%. Remove the filter once pueued runs without -vv. sttp1 unchanged (syslog 94+46 GB, / at 40%).
+
+2026-11-29 12:36 PM ET (data-org manager): sttp1 / at 98% (46 GB free): /var/log/syslog.1 140,188,326,825 B (rotated 11-29 00:21 ET) plus syslog 19.8 GB since, almost all pueued -vv dumps (953 GB more was a separate runaway test, sent to its owner). Done: (1) sttp1 got the same rsyslog stopgap as sttp2 (/etc/rsyslog.d/10-drop-pueued.conf, rsyslogd -N1 ok, rsyslog restarted; syslog then grew 3,771 B in 30 s). (2) The real fix is in place on both servers without a restart: ~/.config/systemd/user/pueued.service ExecStart now has no -vv (backup pueued.service.bak-20261129), daemon-reload done, pueued left running; it takes effect at pueued's next start (a restart kills running tasks, so not forced). No installer in this repo writes the unit (searched bin/, scripts; the units date from 2026-11-05 by hand), so AC #1's installer part has nothing to change. Left: sttp1 syslog.1 (140 GB) not deleted (Kevin's delete OK was for sttp2's); remove both rsyslog filters once pueued has restarted without -vv and the journal is checked.
 <!-- SECTION:NOTES:END -->
