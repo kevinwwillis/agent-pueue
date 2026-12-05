@@ -7,7 +7,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-05T18:22:00Z'
-updated_date: '2026-12-05T18:43:00Z'
+updated_date: '2026-12-05T18:58:00Z'
 labels: []
 dependencies: []
 parent_task_id: TASK-003
@@ -48,4 +48,6 @@ Design and reasons (my call):
 - A --ram resize of a job held at a soft limit at or under the new hard limit is no longer refused for the job's stall or refaults: those are against the soft limit, which the resize does not lower.
 - Pilots unchanged: a pilot is released at all the room with no size of its own, so cutting it by use is how the host stays usable; its soft-capped runs are already excluded from --like.
 - No PROTOCOL change: the resize reply only gains an optional soft_limit field; an old client ignores it. VERSION 0.9.3.
+
+2026-12-05 1:58 PM ET tests: python3 -m unittest discover -s tests, run under job (nice 19, idle I/O): branch 378 tests, 3 failures, the same 3 that fail on main at af5caec (365 tests); all 3 are priority tests that see the job's own nice 19, and they pass when run at nice 0 (test_normal_priority_job_runs_at_normal_priority, test_plain_pueue_job_is_not_called_stalled, test_normal_priority_scoped_job_runs_at_nice_0). The new tests (TwoPhaseShrinkRules and 3 LoopTests) fail on the old bin/job and pass on the new one. Not run: JOB_TEST_HOST remote suite, install.sh (the deployer runs these). Acceptance criteria left unchecked: the goal-review hook (pc-management TASK-44) allows a tick only after a goal-review PASS.
 <!-- SECTION:NOTES:END -->
