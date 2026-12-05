@@ -2523,10 +2523,16 @@ class LoopTests(Base):
             self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 60 * MiB
                                         and loop.peaks[tok]["n"] >= 3, n=40))
             limit = self._limit(loop, tok)
+            w = subprocess.Popen([sys.executable, JOB, "wait", "local", str(tid), "--token", tok, "--poll", "0.3"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                 env=self.d.env(**self.env()))
+            time.sleep(1.5)  # the wait has read the alerts so far
             for _ in range(3):  # well past oversize_after_min, using 60 MiB of its 400
                 now[0] += 61
                 self.host.tick()
                 loop.cycle()
+            time.sleep(1.5)
+            self.assertIsNone(w.poll())  # a note does not end the wait
             self.assertIsNone(self._high(loop, tok))
             self.assertNotIn("memory_high", self.queue_file(tok))
             self.assertEqual(self.counted(tok), limit)  # counted at its declared size's limit
@@ -2535,8 +2541,14 @@ class LoopTests(Base):
             self.assertEqual(self.status(tid), "Running")
             self.assertIsNone(self._high(loop, tok))
             self.assertFalse(self.queue_file(tok).get("soft_capped"))
+            self.assertIsNone(w.poll())
         finally:
             self.job("kill", "local", str(tid))
+        out, err = w.communicate(timeout=60)
+        self.assertNotEqual(w.returncode, 201, out + err)  # ended by the kill, never by an ALERT
+        self.assertEqual(err.count("note: admission: in "), 1, err)  # said once
+        self.assertIn("covers only the part of the run seen so far", err)
+        self.assertNotIn("--ram", err)
 
     def test_a_resize_to_its_size_has_the_loop_lift_its_soft_limit_or_says_it_stays(self):
         # TASK-003.12 #2: cut on its task's history, then its owner gives it its own size back with job resize
@@ -4012,10 +4024,16 @@ class TwoPhaseShrinkRules(unittest.TestCase):
         q = self.job()
         self.assertFalse(self.shrink(loop, con, q))
         self.assertEqual(loop.calls, [])
-        # it is not cut, so its owner gets the one-time oversize ALERT with a size to resize to, as with auto_resize off
-        self.assertEqual([a[0] for a in loop.alerts], ["oversize"])
-        self.assertIsInstance(q["oversize"], dict)
-        self.assertEqual(loop.alerts[0][2]["resize"]["ram"], q["oversize"]["suggest"])
+        # it is not cut; its owner gets one note (not an ALERT: a wait goes on) that says its peak covers only the
+        # part of the run seen so far, with no size to resize to (that would lower its hard limit under a later phase)
+        (kind, msg, extra), = loop.alerts
+        self.assertEqual(kind, "oversize_unmeasured")
+        self.assertEqual(extra, {"notice": True})
+        self.assertIn("covers only the part of the run seen so far", msg)
+        self.assertIn("a later phase may need its declared size", msg)
+        self.assertNotIn("job resize", msg)
+        self.assertNotIn("--ram", msg)
+        self.assertIsNone(q.get("oversize"))  # nor does job room show a size to shrink it to
         # a job that uses most of its size is not oversized: no alert
         loop.alerts.clear()
         self.assertFalse(self.shrink(loop, con, self.job(), use=20 * GB))
@@ -4172,6 +4190,19 @@ class TwoPhaseShrinkRules(unittest.TestCase):
         # a soft limit that a whole run allows is left alone while the job does not press it
         loop, q = self.grow(100 * GB, 2 * GB, self.QUIET, high=20 * GB, history=10 * GB)
         self.assertEqual(loop.calls, [])
+
+    def test_a_raise_only_the_rules_allow_goes_to_that_limit_and_no_further(self):
+        # a whole run allows a soft limit 6% over the 10 GB it has: raised to that, not by grow_factor (15 GB),
+        # which auto_shrink would then cut back
+        target = self.j.ram_limit(self.s, 5.6533 * GB * self.s["margins"]["ram"])
+        self.assertGreater(target, 1.05 * 10 * GB)
+        loop, q = self.grow(100 * GB, 2 * GB, self.QUIET, high=10 * GB, history=5.6533 * GB)
+        self.assertEqual(len(loop.calls), 1)
+        self.assertEqual(loop.calls[0][0], "grow")
+        self.assertAlmostEqual(loop.calls[0][1], target, delta=4096)
+        # held at it: doubled as before
+        loop, q = self.grow(100 * GB, 10 * GB, self.HELD, high=10 * GB, history=5.6533 * GB)
+        self.assertAlmostEqual(loop.calls[0][1], 20 * GB, delta=4096)
 
     def test_a_job_found_held_at_its_soft_limit_is_saved_as_soft_capped(self):
         # no room and already marked blocked: nothing else saves it, so auto_shrink's guard (read from the queue

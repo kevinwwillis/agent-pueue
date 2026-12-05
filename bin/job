@@ -3818,6 +3818,24 @@ class Loop:
                            if projected > p["ram"] else "", 100 * self.s["oversize_fraction"], _gbs(size),
                            _gbs(counted), _size_arg(suggest)), extra={"resize": {"ram": _size_arg(suggest)}})
 
+    def note_unmeasured(self, q, now, p):
+        """Tell the owner of a job auto_shrink does not cut for want of a whole run, once, that its RAM so far is well
+        under its size (TASK-003.12). It is a note, not an ALERT (a wait prints it and keeps waiting), and it gives no
+        size to resize to: its peak covers only the part of the run seen so far, a later phase may need its declared
+        size, and a job resize to that peak would lower its hard limit under what that phase needs. A RAM trend still
+        rising (its progress lines) counts, as for the oversize ALERT."""
+        size = q["size"]["ram"]
+        need = max(p["ram"], _ram_at_total(q.get("progress") or []) or 0)
+        if not size or need >= self.s["oversize_fraction"] * size:
+            return
+        self.adm.alert(q, "oversize_unmeasured", "in %s its RAM peaked at %s, under %g%% of its size of %s, but no "
+                       "earlier complete run of its task at least that size is known here, so that peak covers only "
+                       "the part of the run seen so far and a later phase may need its declared size. The loop does "
+                       "not cut it and it keeps its size; if you know a whole run needs less, size the next run with "
+                       "--like once a run has finished, or measure it with --pilot" % (
+                           _fmt_dur(now - q["started"]), _gbs(p["ram"]), 100 * self.s["oversize_fraction"],
+                           _gbs(size)), extra={"notice": True})
+
     def check_undersize(self, q, now, status, u):
         """Note a running job that spends a large share of its time stalled reclaiming memory against its own RAM
         limit, and ALERT its owner once: it is undersized. Its stall is not host memory pressure and holds no other
@@ -3869,8 +3887,7 @@ class Loop:
         with no such run it is not cut at all: its size is the only measure of its whole run. Nor is a job cut that
         was held at a soft limit already in this run (its use so far proved too low a guide once), or one whose
         owner gave it a RAM size with job resize while it ran (_owner_ram_resize). A job not cut for want of a whole
-        run gets the owner's one-time oversize ALERT instead (check_oversize), as on a host with auto_resize off: its
-        owner knows its phases. Right before the cut the job's queue file is read again: a job resize that landed
+        run gets a one-time note to its owner instead (note_unmeasured): its owner knows its phases. Right before the cut the job's queue file is read again: a job resize that landed
         since this cycle read the queue (the resize file it wrote) wins, and the job is not cut. A pilot, which has
         no size of its own (it is released at all the room), is cut by its use as before.
         Returns True when it shrank."""
@@ -3902,8 +3919,8 @@ class Loop:
                 return False  # its history can't be read: not cut
             if not whole:
                 # no complete run of its task as large: its size is the only measure of its whole run, so its owner
-                # is told it looks oversized and decides
-                self.check_oversize(q, now, status, p, u)
+                # is told what it used so far, with no size to cut to, and decides
+                self.note_unmeasured(q, now, p)
                 return False
         projected = max(_ram_at_total(q.get("progress") or []) or 0, whole)
         kernel_peak = _read_cg_int(os.path.join(path, "job"), "memory.peak") or 0
@@ -3976,7 +3993,10 @@ class Loop:
             # at most this per grow, so a trend fit or a leak takes room by steps; a job held at its soft limit doubles
             want = limit * (2.0 if high and held else self.s["grow_factor"])
             if target:
-                want = max(want, target)
+                # raised only because the rules allow more now (not held, not pressing): to that, no further, or
+                # auto_shrink would cut the overshoot back
+                pressed = held or need >= self.s["grow_at_fraction"] * limit
+                want = max(want, target) if pressed else target
             new_limit = _whole_pages(int(min(want, counted + max(0, self.room["ram"]["room"]))))
             if high and new_limit >= 0.95 * u["limit"]:  # as far as its hard limit: lift the soft limit
                 if new_limit >= u["limit"] or u["limit"] - counted <= max(0, self.room["ram"]["room"]):
@@ -5698,6 +5718,9 @@ class Waiter:
                 msgs = []
                 for a in s["alerts"]:
                     m = a.get("message") or a.get("kind") or "?"
+                    if a.get("notice"):  # for the owner to read; the wait goes on (each kind is said once)
+                        sys.stderr.write("job: %s#%s note: admission: %s\n" % (self.host, self.tid, m))
+                        continue
                     rs = a.get("resize") if isinstance(a.get("resize"), dict) else {}
                     rg = a.get("resume") if isinstance(a.get("resume"), dict) else {}
                     if rg.get("group"):  # the host's message names the machine; here it is named as job knows it
@@ -5707,8 +5730,9 @@ class Waiter:
                         m += " (exact command: job resize %s %s%s --ram %s)" % (
                             self.host, self.tid, (" --token %s" % self.token) if self.token else "", rs["ram"])
                     msgs.append(m)
-                return self._outcome("ALERT", EXIT["ALERT"], s, note="admission: %s; the job keeps its place" %
-                                     "; ".join(msgs))
+                if msgs:
+                    return self._outcome("ALERT", EXIT["ALERT"], s, note="admission: %s; the job keeps its place" %
+                                         "; ".join(msgs))
         if status == "Stashed" and s.get("held"):
             now = time.monotonic()
             if self.told_held is None or now - self.told_held >= HELD_NOTICE_S:

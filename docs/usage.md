@@ -407,11 +407,14 @@ when it fits. The design is [admission.md](admission.md). On such a host:
   - A job that uses well under its size is counted, after 30 minutes (`oversize_after_min`; a pilot after
     `pilot.shrink_after_min`), at the size `--like` would give it, when that lowers its count by at least a fifth
     (`auto_shrink_min_saving`). That is a soft limit: its hard RAM limit stays, so if it later needs more it is
-    held at its soft limit, never stopped, until the loop raises it (it doubles it at once while the host has room). A job whose RAM trend (its `$JOB_PROGRESS` lines) is
+    held at its soft limit, never stopped, until the loop raises it (it doubles it at once while the host has room;
+    a job that is not a pilot and has no complete earlier run as large has it lifted straight to its hard limit). A
+    job whose RAM trend (its `$JOB_PROGRESS` lines) is
     still rising is sized by where the trend ends. A job that is not a pilot is cut only below what an earlier
     complete run of its task (exited 0, declared at least as large) needed, never on what its own early phase
-    used: with no such run it is not cut and its owner gets one oversize `ALERT` instead, and it is not cut again
-    once it was held at its soft limit.
+    used: with no such run it is not cut, and its wait prints one note (`job: HOST#ID note: admission: ...`, the
+    wait goes on) that its peak so far is low but covers only the part of the run seen so far; the note gives no
+    size to resize to. It is not cut again once it was held at its soft limit.
   - `job resize` with `--ram` on a running job the loop cut to a soft limit does not lift it itself: it marks the
     job, the loop lifts the soft limit as soon as the host has room for it and never cuts it again, and the reply
     says plainly that the soft limit stays until then and how much room that takes.

@@ -489,8 +489,11 @@ itself and asks nothing of their owners:
   peak of an earlier complete run of its task on the host (exited 0, measured at least 3 times, never held at a
   soft limit, and declared at least as large as this job, from any session: a smaller run of the same task id says
   nothing about a bigger one; and the run its `--like` came from, if a complete run) times `margins.ram`. A job
-  with no such run is not cut at all; its owner gets the one-time oversize ALERT instead (see "Oversize ALERT"
-  below), since only the owner knows its phases. Nor is a job cut that was held at a soft limit earlier in the same
+  with no such run is not cut at all, since only its owner knows its phases; its owner gets one note instead (kind
+  `oversize_unmeasured`, marked `notice`: a wait prints it as `job: HOST#ID note: admission: ...` and keeps
+  waiting), saying its peak so far is under `oversize_fraction` of its size but covers only the part of the run
+  seen so far, so a later phase may need its declared size. The note gives no size to resize to: a `job resize` to
+  that peak would lower its hard limit under what such a phase needs. Nor is a job cut that was held at a soft limit earlier in the same
   run, or one whose owner gave it a RAM size with `job resize` while it ran, including a resize that lands while a
   cycle runs: the job's queue and resize files are read again right before the cut. A pilot, released at all the
   room with no size of its own, is cut by its use as above.
@@ -506,7 +509,8 @@ itself and asks nothing of their owners:
   apart, not all at once. A soft limit the shrink rules above would not set now is raised, as far as the room
   allows, whether or not the job presses it: to the job's hard limit (lifted) when it would not be cut at all (its
   owner gave it a RAM size with `job resize` while it ran, or no complete run as large is known, as for a cut an
-  older loop made), else up to the lowest soft limit that run's peak allows. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
+  older loop made), else up to the lowest soft limit that run's peak allows. Raised only for that reason (not held,
+  not pressing), it goes to that limit and no further, so the shrink rules do not cut the excess back. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
   has the soft limit doubled, not raised by `grow_factor`, the loop's next cycle comes at `pilot_sample_interval_s`,
   and a soft limit that would reach 95% of the hard limit is lifted instead. That count also makes the job's stall
   its own (not host memory pressure), like a stall at its hard limit. Such a job's record gets `soft_capped`: its peak
@@ -515,8 +519,7 @@ itself and asks nothing of their owners:
   until the loop cuts it again. A raise under 5% is not made: the job is marked `grow_blocked`, and only then does an
   undersized ALERT go to its owner. Its record's `resized` entry says `"auto": "grow"`.
 
-With `auto_resize` off, two tools let a job's owner give room back (with it on, the Oversize ALERT is still made for
-a job the loop does not cut for want of a complete run as large):
+With `auto_resize` off, two tools let a job's owner give room back:
 
 - **Oversize ALERT.** When an admitted job that is not a pilot (and does not run its work in containers) has run for
   `oversize_after_min` and was measured at least 3 times, and its RAM need so far is under `oversize_fraction` of
