@@ -7,7 +7,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-05T18:22:00Z'
-updated_date: '2026-12-05T18:58:00Z'
+updated_date: '2026-12-05T19:33:00Z'
 labels: []
 dependencies: []
 parent_task_id: TASK-003
@@ -50,4 +50,15 @@ Design and reasons (my call):
 - No PROTOCOL change: the resize reply only gains an optional soft_limit field; an old client ignores it. VERSION 0.9.3.
 
 2026-12-05 1:58 PM ET tests: python3 -m unittest discover -s tests, run under job (nice 19, idle I/O): branch 378 tests, 3 failures, the same 3 that fail on main at af5caec (365 tests); all 3 are priority tests that see the job's own nice 19, and they pass when run at nice 0 (test_normal_priority_job_runs_at_normal_priority, test_plain_pueue_job_is_not_called_stalled, test_normal_priority_scoped_job_runs_at_nice_0). The new tests (TwoPhaseShrinkRules and 3 LoopTests) fail on the old bin/job and pass on the new one. Not run: JOB_TEST_HOST remote suite, install.sh (the deployer runs these). Acceptance criteria left unchecked: the goal-review hook (pc-management TASK-44) allows a tick only after a goal-review PASS.
+
+2026-12-05 2:22 PM ET, fixes from the full review (sent by the coordinator):
+1. A non-pilot not cut for want of a whole run now gets the owner's one-time oversize ALERT (check_oversize) from inside auto_shrink, as with auto_resize off; docs updated.
+2. whole_run_peak counts only earlier complete runs declared at least as large as this job (size.ram), over every session (the highest peak), plus the --like source if a complete run (--like is the owner's word that the runs are alike; its size is the like source's peak times margins.ram, so a cut from it gives back about nothing). A run whose declared size can't be read is not counted.
+3. auto_shrink reads the job's queue file again (adm.read_queue, which applies the resize file) right before the cut and does not cut when the job is gone, no longer released, at another size, or now carries an owner --ram resize.
+4. auto_grow raises a soft limit auto_shrink would not set now (Loop._soft_target): to the hard limit when the job would not be cut at all (owner --ram resize, or no complete run as large: a cut by an older loop), else up to ram_limit(whole-run peak x margins.ram) when it sits under that; only when that is at least 5% over the soft limit, as far as the room allows, by the same counted path as the owner lift.
+6. auto_grow saves the queue file right after setting soft_capped.
+Tests: the _resize_running skip branch is covered by a real-scope test that fails with the branch removed (checked).
+Set aside by the coordinator: legacy pre-0.9.3 owner entries count as naming RAM (documented); the reply's soft-limit state is read outside the queue lock (cosmetic); per-cycle cost: whole_run_peak is now a read-only query of all complete runs of the task (filtered by declared size in Python) per running non-pilot past oversize_after_min with no cut, and per soft-limited job in auto_grow; the jobs table has no index on task. Negligible at today's table sizes; add an index on (task) if TASK-003.11's slow cycles point at it.
+
+2026-12-05 2:33 PM ET tests: python3 -m unittest discover -s tests at nice 0, outside job: Ran 383 tests, OK (skipped=12).
 <!-- SECTION:NOTES:END -->

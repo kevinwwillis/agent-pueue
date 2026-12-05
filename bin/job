@@ -2447,21 +2447,25 @@ class Admission:
             con.row_factory = None
 
     def whole_run_peak(self, con, q):
-        """The RAM a whole run of the job is known to need, or None: the highest RAM peak of an earlier complete run
-        of its task here (exited 0, measured at least LIKE_MIN_SAMPLES times, never held at a soft limit, whose peak
-        may be that limit rather than its need), from the same session's runs when it has any, else any session's,
-        and of the run its size was taken from (--like) when that was such a run. A pilot stopped at its time limit
-        is not a whole run. The part of this run seen so far says nothing about its later phases; this does."""
+        """The RAM a whole run of the job is known to need, or None: the highest RAM peak, over every session, of an
+        earlier complete run of its task here (exited 0, measured at least LIKE_MIN_SAMPLES times, never held at a
+        soft limit, whose peak may be that limit rather than its need) that was declared at least as large as this
+        job (a smaller run of the same task id, a copy step or a small dataset, says nothing about a bigger one), and
+        of the run its size was taken from (--like) when that was a complete run: --like is the owner's word that
+        this run is like that one. A pilot stopped at its time limit is not a whole run. The part of this run seen so
+        far says nothing about its later phases; this does (TASK-003.12)."""
         ok = ("ended IS NOT NULL AND how = 'exit' AND exit = 0 AND soft_capped IS NULL AND peak_samples >= ? AND "
               "peak_ram > 0")
+        size = (q.get("size") or {}).get("ram") or 0
         best = None
-        for same in ((True, False) if q.get("session") else (False,)):
-            r = con.execute("SELECT MAX(peak_ram) FROM jobs WHERE task = ? AND token != ? AND %s%s" % (
-                ok, " AND session = ?" if same else ""),
-                (q.get("task"), q["token"], LIKE_MIN_SAMPLES) + ((q["session"],) if same else ())).fetchone()
-            if r and r[0]:
-                best = r[0]
-                break
+        for peak, declared in con.execute("SELECT peak_ram, size FROM jobs WHERE task = ? AND token != ? AND %s" % ok,
+                                          (q.get("task"), q["token"], LIKE_MIN_SAMPLES)):
+            try:
+                ram = (json.loads(declared) or {}).get("ram") or 0
+            except (TypeError, ValueError, AttributeError):
+                continue  # its declared size can't be read: not known to be as large
+            if size and ram >= size:
+                best = max(best or 0, peak)
         if q.get("like_from") and q.get("like_from") != q["token"]:
             r = con.execute("SELECT peak_ram FROM jobs WHERE token = ? AND %s" % ok,
                             (q["like_from"], LIKE_MIN_SAMPLES)).fetchone()
@@ -3864,8 +3868,11 @@ class Loop:
         goes under what an earlier complete run of its task needed (Admission.whole_run_peak) times margins.ram, and
         with no such run it is not cut at all: its size is the only measure of its whole run. Nor is a job cut that
         was held at a soft limit already in this run (its use so far proved too low a guide once), or one whose
-        owner gave it a RAM size with job resize while it ran (_owner_ram_resize). A pilot, which has no size of its
-        own (it is released at all the room), is cut by its use as before.
+        owner gave it a RAM size with job resize while it ran (_owner_ram_resize). A job not cut for want of a whole
+        run gets the owner's one-time oversize ALERT instead (check_oversize), as on a host with auto_resize off: its
+        owner knows its phases. Right before the cut the job's queue file is read again: a job resize that landed
+        since this cycle read the queue (the resize file it wrote) wins, and the job is not cut. A pilot, which has
+        no size of its own (it is released at all the room), is cut by its use as before.
         Returns True when it shrank."""
         pilot = q.get("pilot")
         after = self.s["pilot"]["shrink_after_min"] if pilot else self.s["oversize_after_min"]
@@ -3894,7 +3901,10 @@ class Loop:
             except sqlite3.Error:
                 return False  # its history can't be read: not cut
             if not whole:
-                return False  # no complete run of its task: its size is the only measure of its whole run
+                # no complete run of its task as large: its size is the only measure of its whole run, so its owner
+                # is told it looks oversized and decides
+                self.check_oversize(q, now, status, p, u)
+                return False
         projected = max(_ram_at_total(q.get("progress") or []) or 0, whole)
         kernel_peak = _read_cg_int(os.path.join(path, "job"), "memory.peak") or 0
         use, cache = (u or {}).get("need") or 0, (u or {}).get("cache") or 0
@@ -3908,6 +3918,10 @@ class Loop:
                    SCOPE_MIN_MEMORY)
         new_high = _whole_pages(max(ram_limit(self.s, int(math.ceil(want / 1e8 - 1e-9)) * 10 ** 8), int(use * 1.1)))
         if new_high > (1 - self.s["auto_shrink_min_saving"]) * counted_now:
+            return False
+        cur = self.adm.read_queue(q["token"])  # a job resize since this cycle read the queue wins
+        if (cur is None or cur.get("state") != "released" or cur.get("size") != q.get("size")
+                or (not pilot and _owner_ram_resize(cur))):
             return False
         return self._soft_limit(con, q, new_high, "shrink")
 
@@ -3931,9 +3945,9 @@ class Loop:
                     self.adm.save(q)
                 high = None
             projected = _ram_at_total(q.get("progress") or []) or 0
-            # its owner gave it a RAM size with job resize while it ran: a soft limit the loop set before is lifted
-            # (to its hard limit, as far as the room allows), whether or not it presses it now (TASK-003.12)
-            lift = bool(high) and not q.get("pilot") and _owner_ram_resize(q)
+            # a soft limit auto_shrink would not set now (TASK-003.12) is raised to what it would allow, as far as
+            # the room allows, whether or not the job presses it
+            target = self._soft_target(con, q, high, u["limit"]) if high else None
             if high:
                 limit = high
                 # held at its soft limit: memory.events high grew and it stalls (no swap, so its own memory can't go
@@ -3941,10 +3955,11 @@ class Loop:
                 # kernel drops clean file cache without a stall, so that is not held
                 held = bool(psi.get("at_limit")) and max(psi.get("full10") or 0, psi.get("full60") or 0) >= \
                     self.s["grow_stall_pct"]
-                pressing = held or lift or need >= self.s["grow_at_fraction"] * limit
+                pressing = held or bool(target) or need >= self.s["grow_at_fraction"] * limit
                 self.throttled = self.throttled or held
                 if held and not q.get("soft_capped"):
                     q["soft_capped"] = now  # its peak may be its soft limit, not its need: not a --like source
+                    self.adm.save(q)  # auto_shrink reads it from the queue file next cycle, whatever happens below
                     try:
                         self.adm.record(con, {"token": q["token"], "soft_capped": 1})
                     except sqlite3.Error:
@@ -3960,8 +3975,8 @@ class Loop:
             counted = self._counted(q, now)["ram_counted"]
             # at most this per grow, so a trend fit or a leak takes room by steps; a job held at its soft limit doubles
             want = limit * (2.0 if high and held else self.s["grow_factor"])
-            if lift:
-                want = max(want, u["limit"])
+            if target:
+                want = max(want, target)
             new_limit = _whole_pages(int(min(want, counted + max(0, self.room["ram"]["room"]))))
             if high and new_limit >= 0.95 * u["limit"]:  # as far as its hard limit: lift the soft limit
                 if new_limit >= u["limit"] or u["limit"] - counted <= max(0, self.room["ram"]["room"]):
@@ -3996,6 +4011,25 @@ class Loop:
                 self.room["ram"]["room"] -= max(0, new_limit - counted)
                 q.pop("grow_blocked", None)
                 self.adm.save(q)
+
+    def _soft_target(self, con, q, high, hard):
+        """The soft limit a job that is not a pilot may be held at now, when that is at least 5% over its soft limit
+        high (else None): its hard limit when auto_shrink would not cut it at all (its owner gave it a RAM size with
+        job resize while it ran, or no complete run of its task as large is known; a cut made by an older loop, or
+        before its owner's resize), else the lowest soft limit auto_shrink allows from that run's peak. A record that
+        can't be read changes nothing (TASK-003.12)."""
+        if q.get("pilot"):
+            return None
+        if _owner_ram_resize(q):
+            target = hard
+        else:
+            try:
+                whole = self.adm.whole_run_peak(con, q)
+            except sqlite3.Error:
+                return None
+            target = (_whole_pages(ram_limit(self.s, whole * self.s["margins"]["ram"])) if whole else hard)
+        target = min(target, hard)
+        return target if target >= 1.05 * high else None
 
     def _soft_limit(self, con, q, high, how):
         """Set a running job's soft RAM limit (its job cgroup's memory.high; None lifts it) and count it there

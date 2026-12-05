@@ -409,8 +409,9 @@ when it fits. The design is [admission.md](admission.md). On such a host:
     (`auto_shrink_min_saving`). That is a soft limit: its hard RAM limit stays, so if it later needs more it is
     held at its soft limit, never stopped, until the loop raises it (it doubles it at once while the host has room). A job whose RAM trend (its `$JOB_PROGRESS` lines) is
     still rising is sized by where the trend ends. A job that is not a pilot is cut only below what an earlier
-    complete run of its task (exited 0) needed, never on what its own early phase used: with no such run it is not
-    cut, and it is not cut again once it was held at its soft limit.
+    complete run of its task (exited 0, declared at least as large) needed, never on what its own early phase
+    used: with no such run it is not cut and its owner gets one oversize `ALERT` instead, and it is not cut again
+    once it was held at its soft limit.
   - `job resize` with `--ram` on a running job the loop cut to a soft limit does not lift it itself: it marks the
     job, the loop lifts the soft limit as soon as the host has room for it and never cuts it again, and the reply
     says plainly that the soft limit stays until then and how much room that takes.

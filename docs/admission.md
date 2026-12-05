@@ -482,15 +482,18 @@ itself and asks nothing of their owners:
   cgroup or reads dropped file pages back, not within `oversize_after_min` of a grow (it needed the room lately), and
   a refused one is tried again after `auto_resize_retry_min`. Only the loop sets a soft limit, in the job's queue
   file and record, which `job resize` does not write. Its record's `resized` entry says `"auto": "shrink"` with
-  `soft_limit` from and to. No oversize ALERT is made.
+  `soft_limit` from and to. No oversize ALERT is made for a job the loop cuts.
   A job that is not a pilot is cut below its declared size only on evidence over a whole run: what it used so far
   may be an early phase (file copies before a fit), and a later phase that needs its size would sit at the soft
   limit making no progress whenever the host has no room to raise it. The cut never goes under the highest RAM
   peak of an earlier complete run of its task on the host (exited 0, measured at least 3 times, never held at a
-  soft limit; the same session's runs when it has any, else any session's; and the run its `--like` came from, if
-  such a run) times `margins.ram`, and a job with no such run is not cut at all. Nor is a job cut that was held at
-  a soft limit earlier in the same run, or one whose owner gave it a RAM size with `job resize` while it ran. A
-  pilot, released at all the room with no size of its own, is cut by its use as above.
+  soft limit, and declared at least as large as this job, from any session: a smaller run of the same task id says
+  nothing about a bigger one; and the run its `--like` came from, if a complete run) times `margins.ram`. A job
+  with no such run is not cut at all; its owner gets the one-time oversize ALERT instead (see "Oversize ALERT"
+  below), since only the owner knows its phases. Nor is a job cut that was held at a soft limit earlier in the same
+  run, or one whose owner gave it a RAM size with `job resize` while it ran, including a resize that lands while a
+  cycle runs: the job's queue and resize files are read again right before the cut. A pilot, released at all the
+  room with no size of its own, is cut by its use as above.
 - **Grow.** After the room is measured each cycle and before held jobs are released, a running job (not one in
   containers) that presses against its limit (its soft limit if it has one, else its hard one: its use, file cache
   excluded, at `grow_at_fraction` of it; a stall over `grow_stall_pct` of the last minute against it; or a RAM trend
@@ -500,8 +503,10 @@ itself and asks nothing of their owners:
   hard limit is raised from then on, with the record, resize file and assignment `job resize` writes, made under
   the queue lock after the cycle's records are committed (lock order: the queue lock, then the records), never put
   back. One grow takes at most `grow_factor` times the limit, so a leak or a trend fit takes room by steps a cycle
-  apart, not all at once. A job whose owner gave it a RAM size with `job resize` while it ran has a soft limit the
-  loop set lifted to its hard limit as far as the room allows, whether or not it presses it. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
+  apart, not all at once. A soft limit the shrink rules above would not set now is raised, as far as the room
+  allows, whether or not the job presses it: to the job's hard limit (lifted) when it would not be cut at all (its
+  owner gave it a RAM size with `job resize` while it ran, or no complete run as large is known, as for a cut an
+  older loop made), else up to the lowest soft limit that run's peak allows. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
   has the soft limit doubled, not raised by `grow_factor`, the loop's next cycle comes at `pilot_sample_interval_s`,
   and a soft limit that would reach 95% of the hard limit is lifted instead. That count also makes the job's stall
   its own (not host memory pressure), like a stall at its hard limit. Such a job's record gets `soft_capped`: its peak
@@ -510,7 +515,8 @@ itself and asks nothing of their owners:
   until the loop cuts it again. A raise under 5% is not made: the job is marked `grow_blocked`, and only then does an
   undersized ALERT go to its owner. Its record's `resized` entry says `"auto": "grow"`.
 
-With `auto_resize` off, two tools let a job's owner give room back:
+With `auto_resize` off, two tools let a job's owner give room back (with it on, the Oversize ALERT is still made for
+a job the loop does not cut for want of a complete run as large):
 
 - **Oversize ALERT.** When an admitted job that is not a pilot (and does not run its work in containers) has run for
   `oversize_after_min` and was measured at least 3 times, and its RAM need so far is under `oversize_fraction` of
