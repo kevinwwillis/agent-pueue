@@ -2390,6 +2390,24 @@ class LoopTests(Base):
         with open(os.path.join(loop.m.scopes()[tok], "job", "memory.max")) as f:
             return int(f.read())
 
+    def _high(self, loop, tok):
+        """Its job cgroup's memory.high: None when it has no soft limit ("max")."""
+        with open(os.path.join(loop.m.scopes()[tok], "job", "memory.high")) as f:
+            v = f.read().strip()
+        return None if v == "max" else int(v)
+
+    def complete_run(self, peak, task="T-adm", session="test"):
+        """Record an earlier complete run of the task (exited 0, measured often) that peaked at peak: the evidence
+        over a whole run the loop needs before it cuts a job below its size (TASK-003.12)."""
+        con = self.j.Admission(self.settings).db()
+        try:
+            con.execute("INSERT INTO jobs (token, task, session, how, exit, ended, peak_ram, peak_cpu, peak_samples, "
+                        "gpus, pueue_id) VALUES (?, ?, ?, 'exit', 0, ?, ?, 1.0, 10, '[]', 0)",
+                        ("%032x" % time.monotonic_ns(), task, session, time.time() - 3600, peak))
+            con.commit()
+        finally:
+            con.close()
+
     def test_max_minutes_over_the_ceiling_is_refused(self):
         self.write_settings(pilot={"max_minutes": 1, "max_minutes_ceiling": 10})
         r = self.submit_sized("true", pilot=True, max_minutes=11)
@@ -2421,6 +2439,7 @@ class LoopTests(Base):
 
     def test_an_oversized_running_job_is_counted_at_its_use_by_the_loop(self):
         self.write_settings(oversize_after_min=1)
+        self.complete_run(70 * MiB)  # a whole earlier run needed 70 MiB of its 400: truly oversized
         now = [time.time()]
         loop = self.loop(clock=lambda: now[0])
         r = self.submit_sized("python3 -c 'b = bytearray(60 * 1024 * 1024); import time; time.sleep(300)'",
@@ -2458,6 +2477,7 @@ class LoopTests(Base):
 
     def test_a_job_cut_to_its_use_that_needs_more_is_slowed_and_grown_not_stopped(self):
         self.write_settings(oversize_after_min=1)
+        self.complete_run(60 * MiB)  # an earlier run never needed more, so it is cut; this one does need more
         now = [time.time()]
         loop = self.loop(clock=lambda: now[0])
         flag = os.path.join(self.d.dir, "phase2-%d" % time.monotonic_ns())
@@ -2479,6 +2499,119 @@ class LoopTests(Base):
             self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 300 * MiB, n=120))
             self.assertEqual(self.status(tid), "Running")
             self.assertGreater(self.queue_file(tok).get("memory_high") or 10 ** 12, high)
+        finally:
+            self.job("kill", "local", str(tid))
+
+    def two_phase_job(self, flag, second=250):
+        return self.submit_sized("python3 -c 'import os, time\nb = bytearray(60 * 1024 * 1024)\n"
+                                 "while not os.path.exists(\"%s\"): time.sleep(0.2)\n"
+                                 "c = bytearray(%d * 1024 * 1024); c[::4096] = b\"x\" * len(c[::4096])\n"
+                                 "print(\"phase 2 done\", flush=True)\n"
+                                 "time.sleep(300)'" % (flag, second), cpus=1, ram=400 * MiB)
+
+    def test_a_job_whose_first_phase_uses_little_is_not_cut_below_its_size(self):
+        # TASK-003.12 #1: no complete run of its task, so what its first phase used is no measure of its later one
+        self.write_settings(oversize_after_min=1)
+        now = [time.time()]
+        loop = self.loop(clock=lambda: now[0])
+        flag = os.path.join(self.d.dir, "phase2-%d" % time.monotonic_ns())
+        r = self.two_phase_job(flag)
+        tid, tok = r["data"]["id"], r["data"]["token"]
+        try:
+            self.assertTrue(self.cycles(loop, lambda: self.status(tid) == "Running"))
+            self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 60 * MiB
+                                        and loop.peaks[tok]["n"] >= 3, n=40))
+            limit = self._limit(loop, tok)
+            for _ in range(3):  # well past oversize_after_min, using 60 MiB of its 400
+                now[0] += 61
+                self.host.tick()
+                loop.cycle()
+            self.assertIsNone(self._high(loop, tok))
+            self.assertNotIn("memory_high", self.queue_file(tok))
+            self.assertEqual(self.counted(tok), limit)  # counted at its declared size's limit
+            open(flag, "w").close()  # its second phase needs its size, and gets it at once
+            self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 300 * MiB, n=60))
+            self.assertEqual(self.status(tid), "Running")
+            self.assertIsNone(self._high(loop, tok))
+            self.assertFalse(self.queue_file(tok).get("soft_capped"))
+        finally:
+            self.job("kill", "local", str(tid))
+
+    def test_a_resize_to_its_size_has_the_loop_lift_its_soft_limit_or_says_it_stays(self):
+        # TASK-003.12 #2: cut on its task's history, then its owner gives it its own size back with job resize
+        self.write_settings(oversize_after_min=1)
+        self.complete_run(60 * MiB)
+        now = [time.time()]
+        loop = self.loop(clock=lambda: now[0])
+        flag = os.path.join(self.d.dir, "phase2-%d" % time.monotonic_ns())
+        r = self.two_phase_job(flag)
+        tid, tok = r["data"]["id"], r["data"]["token"]
+        try:
+            self.assertTrue(self.cycles(loop, lambda: self.status(tid) == "Running"))
+            self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 60 * MiB
+                                        and loop.peaks[tok]["n"] >= 3, n=40))
+            limit = self._limit(loop, tok)
+            now[0] += 61
+            self.host.tick()
+            loop.cycle()
+            high = self._high(loop, tok)
+            self.assertLess(high, 250 * MiB)
+            # no room on the host: the resize is made, and says plainly that the soft limit stays
+            self.host.set(avail=1 * GB)
+            loop.samples = []
+            self.host.tick()
+            loop.cycle()
+            p = self.job("resize", "local", str(tid), "--token", tok, "--ram", "400Mi", **self.env())
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("was NOT lifted by this resize and stays for now", p.stdout)
+            self.assertIn("when this host has", p.stdout)
+            self.assertNotIn("counted at that from the admission loop's next cycle", p.stdout)
+            for _ in range(2):
+                self.host.tick()
+                loop.cycle()
+            self.assertEqual(self._high(loop, tok), high)  # no room: still held there, still counted there
+            self.assertEqual(self.counted(tok), high)
+            # room frees: the loop lifts it, counts it at its hard limit, and never cuts it again
+            self.host.set(avail=50 * GB)
+            loop.samples = []
+            self.assertTrue(self.cycles(loop, lambda: self._high(loop, tok) is None, n=10))
+            self.assertEqual(self._limit(loop, tok), limit)
+            self.host.tick()
+            loop.cycle()
+            self.assertEqual(self.counted(tok), limit)
+            for _ in range(3):
+                now[0] += 61
+                self.host.tick()
+                loop.cycle()
+            self.assertIsNone(self._high(loop, tok))
+            self.assertNotIn("memory_high", self.queue_file(tok))
+            open(flag, "w").close()
+            self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 300 * MiB, n=60))
+            self.assertEqual(self.status(tid), "Running")
+        finally:
+            self.job("kill", "local", str(tid))
+
+    def test_a_resize_to_its_size_with_room_says_the_loop_lifts_it_next_cycle(self):
+        self.write_settings(oversize_after_min=1)
+        self.complete_run(60 * MiB)
+        now = [time.time()]
+        loop = self.loop(clock=lambda: now[0])
+        r = self.two_phase_job(os.path.join(self.d.dir, "never-%d" % time.monotonic_ns()))
+        tid, tok = r["data"]["id"], r["data"]["token"]
+        try:
+            self.assertTrue(self.cycles(loop, lambda: self.status(tid) == "Running"))
+            self.assertTrue(self.cycles(loop, lambda: (loop.peaks.get(tok) or {}).get("ram", 0) >= 60 * MiB
+                                        and loop.peaks[tok]["n"] >= 3, n=40))
+            now[0] += 61
+            self.host.tick()
+            loop.cycle()
+            self.assertIsNotNone(self._high(loop, tok))
+            p = self.job("resize", "local", str(tid), "--token", tok, "--ram", "400Mi", **self.env())
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("the loop lifts it at its next cycle", p.stdout)
+            self.host.tick()
+            loop.cycle()
+            self.assertIsNone(self._high(loop, tok))
         finally:
             self.job("kill", "local", str(tid))
 
@@ -3784,6 +3917,162 @@ class SoftLimitRules(unittest.TestCase):
             self.assertIsNone(adm.find_last(con, "T-s", "x"))
         finally:
             con.close()
+
+
+class TwoPhaseShrinkRules(unittest.TestCase):
+    """TASK-003.12: a job is not cut below its declared size from what an early phase used (no daemon)."""
+
+    setUp = ReviewThreeRules.setUp
+    oversize_loop = ReviewThreeRules.oversize_loop
+    TOK = "e" * 32
+
+    def shrink_loop(self):
+        loop = self.oversize_loop()
+        loop.scopes_now = {self.TOK: "/nonexistent"}
+        loop.calls = []
+        loop._soft_limit = lambda con, q, high, how: loop.calls.append((how, high)) or True
+        con = loop.adm.db()
+        self.addCleanup(con.close)
+        return loop, con
+
+    def job(self, size=30 * GB, **kw):
+        """A job declared at size, running for hours, whose first phase (file copies) used 0.25 GB."""
+        q = {"token": self.TOK, "task": "T-two", "session": "s", "size": {"cpus": 9, "ram": size, "gpus": 0,
+                                                                          "gpu_mem": 0},
+             "started": 1000.0, "released": 1000.0, "memory_max": self.j.ram_limit(self.s, size), "gpus": [],
+             "stall60": 0.0, "refault_grew": False, "constraints": {}}
+        q.update(kw)
+        return q
+
+    def earlier_run(self, con, peak, token="1" * 32, task="T-two", session="s", how="exit", exit=0, samples=10,
+            soft_capped=None):
+        con.execute("INSERT INTO jobs (token, task, session, how, exit, ended, peak_ram, peak_cpu, peak_samples, "
+                    "gpus, pueue_id, soft_capped) VALUES (?, ?, ?, ?, ?, 500.0, ?, 1.0, ?, '[]', 7, ?)",
+                    (token, task, session, how, exit, peak, samples, soft_capped))
+        con.commit()
+
+    def shrink(self, loop, con, q, use=0.25 * GB):
+        p = {"ram": use, "n": 100, "current": use}
+        u = {"ram": use, "need": use, "cache": 0, "limit": q["memory_max"]}
+        return loop.auto_shrink(con, q, 30000.0, "Running", p, u)
+
+    def test_a_job_with_no_complete_run_is_not_cut_below_its_size(self):
+        loop, con = self.shrink_loop()
+        self.assertFalse(self.shrink(loop, con, self.job()))
+        self.assertEqual(loop.calls, [])
+
+    def test_runs_that_do_not_cover_a_whole_run_are_not_evidence(self):
+        loop, con = self.shrink_loop()
+        self.earlier_run(con, GB, token="1" * 32, how="exit", exit=1)                # failed: its peak is a lower bound
+        self.earlier_run(con, GB, token="2" * 32, how="pilot time limit", exit=None)  # a pilot: part of a run
+        self.earlier_run(con, GB, token="3" * 32, soft_capped=1)                      # held at a soft limit
+        self.earlier_run(con, GB, token="4" * 32, samples=2)                          # measured too few times
+        self.earlier_run(con, GB, token="5" * 32, task="T-other")                     # another task
+        self.assertIsNone(loop.adm.whole_run_peak(con, self.job()))
+        self.assertFalse(self.shrink(loop, con, self.job()))
+        self.assertEqual(loop.calls, [])
+
+    def test_a_truly_oversize_job_is_still_cut_to_what_a_whole_run_needed(self):
+        loop, con = self.shrink_loop()
+        self.earlier_run(con, 2 * GB)  # its last complete run peaked at 2 GB over the whole run
+        q = self.job()
+        self.assertTrue(self.shrink(loop, con, q))
+        (how, high), = loop.calls
+        self.assertEqual(how, "shrink")
+        self.assertGreaterEqual(high, self.j.ram_limit(self.s, 2 * GB * self.s["margins"]["ram"]) - 4096)
+        self.assertLess(high, 0.8 * q["memory_max"])
+
+    def test_the_cut_covers_the_whole_runs_peak_not_this_runs_early_phase(self):
+        loop, con = self.shrink_loop()
+        self.earlier_run(con, 20 * GB)  # the fit phase of its last run needed 20 GB; this run has used 0.25 GB so far
+        q = self.job(size=60 * GB)
+        self.assertTrue(self.shrink(loop, con, q))
+        self.assertGreaterEqual(loop.calls[0][1], self.j.ram_limit(self.s, 20 * GB * self.s["margins"]["ram"]) - 4096)
+        loop.calls.clear()
+        # sized 30 GB: 20 GB times margins.ram leaves under auto_shrink_min_saving to give back, so it is not cut
+        self.assertFalse(self.shrink(loop, con, self.job()))
+        self.assertEqual(loop.calls, [])
+
+    def test_the_same_sessions_runs_come_first_and_the_like_source_counts(self):
+        loop, con = self.shrink_loop()
+        self.earlier_run(con, 2 * GB, token="1" * 32, session="s")
+        self.earlier_run(con, 25 * GB, token="2" * 32, session="other")
+        self.assertEqual(loop.adm.whole_run_peak(con, self.job()), 2 * GB)
+        self.assertEqual(loop.adm.whole_run_peak(con, self.job(session="new")), 25 * GB)
+        self.earlier_run(con, 9 * GB, token="3" * 32, task="T-src", session="x")
+        self.assertEqual(loop.adm.whole_run_peak(con, self.job(like_from="3" * 32)), 9 * GB)
+
+    def test_a_job_held_at_a_soft_limit_or_resized_by_its_owner_is_not_cut_again(self):
+        loop, con = self.shrink_loop()
+        self.earlier_run(con, 2 * GB)
+        self.assertFalse(self.shrink(loop, con, self.job(soft_capped=900.0)))
+        owner = {"t": 900.0, "state": "released", "from": {"cpus": 9, "ram": 30 * GB},
+                 "to": {"cpus": 9, "ram": 30 * GB}, "ram_named": True}
+        self.assertFalse(self.shrink(loop, con, self.job(resized=[owner])))
+        legacy = {k: v for k, v in owner.items() if k != "ram_named"}  # written by a job before 0.9.3
+        self.assertFalse(self.shrink(loop, con, self.job(resized=[legacy])))
+        self.assertEqual(loop.calls, [])
+        # a --cpus-only resize says nothing of its RAM, and a resize while it was held is its size before it ran
+        for other in (dict(owner, ram_named=False), dict(owner, state="held")):
+            self.assertTrue(self.shrink(loop, con, self.job(resized=[other])), other)
+
+    def test_a_pilot_is_still_cut_by_its_use(self):
+        loop, con = self.shrink_loop()
+        q = self.job(pilot=True, memory_max=40 * GB)
+        self.assertTrue(self.shrink(loop, con, q))
+        self.assertLess(loop.calls[0][1], 2 * GB)
+
+    def grow(self, room, need, psi, resized):
+        loop = SoftLimitRules.grow_loop(self, room)
+        loop.scopes_now = {self.TOK: "/nonexistent"}
+        q = {"token": self.TOK, "memory_high": 14 * GB, "_cur": 14 * GB, "constraints": {}, "size": {"cpus": 9},
+             "resized": resized}
+        use = {self.TOK: {"limit": 37.5 * GB, "need": need, "psi": psi}}
+        orig = self.j._task_status
+        self.j._task_status = lambda t: "Running"
+        try:
+            con = loop.adm.db()
+            try:
+                loop.auto_grow(con, 1000.0, [q], {self.TOK: {}}, use)
+                con.commit()
+            finally:
+                con.close()
+        finally:
+            self.j._task_status = orig
+        return loop, q
+
+    OWNER = [{"t": 900.0, "state": "released", "from": {"cpus": 9, "ram": 30 * GB}, "to": {"cpus": 9, "ram": 30 * GB},
+              "ram_named": True}]
+
+    def test_an_owner_resize_has_the_loop_lift_its_soft_limit_when_there_is_room(self):
+        quiet = {"full10": 0.0, "full60": 0.0}
+        loop, q = self.grow(100 * GB, 2 * GB, quiet, self.OWNER)  # not pressing it: lifted all the same
+        self.assertEqual(loop.calls, [("grow", None)])
+        loop, q = self.grow(100 * GB, 2 * GB, quiet, [dict(self.OWNER[0], ram_named=False)])
+        self.assertEqual(loop.calls, [])  # a --cpus-only resize: the usual rules (not pressing: left alone)
+
+    def test_an_owner_resize_without_room_leaves_the_soft_limit_and_marks_it_blocked(self):
+        held = {"full10": 45.0, "full60": 45.0, "at_limit": True}
+        loop, q = self.grow(0, 14 * GB, held, self.OWNER)
+        self.assertEqual(loop.calls, [])
+        self.assertTrue(q.get("grow_blocked"))
+        loop, q = self.grow(10 * GB, 14 * GB, held, self.OWNER)  # part of the room it needs: raised that far
+        self.assertEqual(loop.calls[0][0], "grow")
+        self.assertAlmostEqual(loop.calls[0][1], 24 * GB, delta=4096)
+
+    def test_resize_says_plainly_whether_the_soft_limit_stays(self):
+        r = {"token": self.TOK, "size": {"cpus": 9, "ram": 30 * GB}}
+        s = {"high": 13.96 * GB, "by_loop": True, "limit": 37.5 * GB, "need": 23.54 * GB, "room": 0, "room_age": 12,
+             "interval": 15, "lifts": True}
+        text = self.j._soft_limit_text(s, "h", 1333, r)
+        self.assertIn("soft limit (memory.high) of 14.0 GB, set by the admission loop, was NOT lifted", text)
+        self.assertIn("when this host has 23.5 GB of RAM room for it (0.0 GB free at its last cycle", text)
+        text = self.j._soft_limit_text(dict(s, room=50 * GB), "h", 1333, r)
+        self.assertIn("lifts it at its next cycle (about 15 s)", text)
+        self.assertIn("NOT lifted by this resize", text)
+        text = self.j._soft_limit_text(dict(s, lifts=False), "h", 1333, r)
+        self.assertIn("NOT lifted and stays", text)
+        self.assertIn("job resize h 1333 --token %s --ram 30.0G" % self.TOK, text)
 
 
 if __name__ == "__main__":

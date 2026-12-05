@@ -3,9 +3,11 @@ id: TASK-003.12
 title: >-
   Auto-shrink cuts a job to a soft limit during a low-RAM phase; it then crawls
   in reclaim when a later phase needs its size
-status: To Do
-assignee: []
+status: In Progress
+assignee:
+  - '@claude'
 created_date: '2026-12-05T18:22:00Z'
+updated_date: '2026-12-05T18:43:00Z'
 labels: []
 dependencies: []
 parent_task_id: TASK-003
@@ -23,3 +25,27 @@ sttp2#1333 (w3-excess null rerun, --ram 30G --cpus 9, limit 37.5 GB) started 202
 - [ ] #1 A job whose early phase uses little RAM is not cut below its declared size when its later phase needs it
 - [ ] #2 job resize to a size at or above the job's use lifts its soft limit, or reports that it did not
 <!-- AC:END -->
+
+## Implementation Plan
+
+<!-- SECTION:PLAN:BEGIN -->
+1. auto_shrink: a non-pilot is cut below its declared size only on a whole earlier complete run of its task (Admission.whole_run_peak); never when none exists, when it was held at a soft limit this run, or after an owner --ram resize. Pilots unchanged.
+2. job resize --ram on a running job marks it (resized entry ram_named); the loop's auto_grow lifts that job's soft limit to its hard limit as room allows; the resize reply says plainly the soft limit stays until then, with the room it takes and the room at the last cycle. Stall/refault checks do not refuse a resize of a job held at a soft limit at or under the new hard limit.
+3. Unit tests (TwoPhaseShrinkRules) and real-scope LoopTests for both criteria and for a truly oversize job still cut; update the two existing tests that cut a job with no history.
+4. Docs: admission.md, usage.md. VERSION 0.9.3.
+<!-- SECTION:PLAN:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-05 1:45 PM ET, facts checked read-only on sttp2 (queue file and record of token d87836737e79...): the loop's first auto shrink (4:58 AM ET) cut #1333's soft limit from 37.5 GB to 0.25 GB, not 13.96 GB; grows doubled it step by step, a second auto shrink at 7:56 AM ET, 30 min after a grow, cut it back to 0.25 GB, and grows reached 13.96 GB at 10:56 AM ET; grow_blocked was set at 11:03 AM ET (no room). The 30G resize at 1:21 PM ET took the --cpus-only path of _resize_running (same RAM as declared): it wrote memory_max/ram_counted 37.5 GB to the resize file, but _counted counts a job with memory_high at its soft limit, and nothing wrote memory.high, so it stayed at 13.96 GB.
+
+Design and reasons (my call):
+- Cause: auto_shrink sized a non-pilot from p['ram'] (its sampled peak so far), which covers only the phases seen. Fix: a non-pilot is cut below its declared size only when an earlier complete run of its task (exit 0, >= 3 samples, not soft_capped; same session first, else any session; plus its --like source if such a run) shows what a whole run needs; the cut never goes under that peak times margins.ram. With no such run it is not cut at all: its declared size is the only whole-run evidence, and the pilot then --like path is how a job gets measured. Rejected: progress-trend evidence (a phase change breaks it the same way) and a time-based wait (a phase can last hours).
+- A job held at its soft limit once in this run (q soft_capped) is not cut again: on sttp2 the loop re-cut #1333 30 min after growing it.
+- An owner --ram resize while running sticks: resized entries now carry ram_named; the loop never cuts such a job again, and auto_grow treats its soft limit as pressing with target its hard limit (lifted fully when room covers it, part way otherwise, grow_blocked when none). Owner entries written before 0.9.3 (no ram_named) count as naming RAM, so #1333's existing resize entry makes the loop lift its soft limit once room frees after deploy.
+- job resize does not write memory.high itself: lifting it counts the job higher, and the room is only known inside the loop between compute_room and release (a lift from outside could let the same cycle release another job into that room). So the reply says plainly 'was NOT lifted by this resize and stays for now', with the room it takes and the room at the last cycle, and that the loop lifts it then. A --cpus-only resize says it was not lifted and gives the --ram command that does.
+- A --ram resize of a job held at a soft limit at or under the new hard limit is no longer refused for the job's stall or refaults: those are against the soft limit, which the resize does not lower.
+- Pilots unchanged: a pilot is released at all the room with no size of its own, so cutting it by use is how the host stays usable; its soft-capped runs are already excluded from --like.
+- No PROTOCOL change: the resize reply only gains an optional soft_limit field; an old client ignores it. VERSION 0.9.3.
+<!-- SECTION:NOTES:END -->

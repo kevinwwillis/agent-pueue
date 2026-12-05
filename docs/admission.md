@@ -483,6 +483,14 @@ itself and asks nothing of their owners:
   a refused one is tried again after `auto_resize_retry_min`. Only the loop sets a soft limit, in the job's queue
   file and record, which `job resize` does not write. Its record's `resized` entry says `"auto": "shrink"` with
   `soft_limit` from and to. No oversize ALERT is made.
+  A job that is not a pilot is cut below its declared size only on evidence over a whole run: what it used so far
+  may be an early phase (file copies before a fit), and a later phase that needs its size would sit at the soft
+  limit making no progress whenever the host has no room to raise it. The cut never goes under the highest RAM
+  peak of an earlier complete run of its task on the host (exited 0, measured at least 3 times, never held at a
+  soft limit; the same session's runs when it has any, else any session's; and the run its `--like` came from, if
+  such a run) times `margins.ram`, and a job with no such run is not cut at all. Nor is a job cut that was held at
+  a soft limit earlier in the same run, or one whose owner gave it a RAM size with `job resize` while it ran. A
+  pilot, released at all the room with no size of its own, is cut by its use as above.
 - **Grow.** After the room is measured each cycle and before held jobs are released, a running job (not one in
   containers) that presses against its limit (its soft limit if it has one, else its hard one: its use, file cache
   excluded, at `grow_at_fraction` of it; a stall over `grow_stall_pct` of the last minute against it; or a RAM trend
@@ -492,7 +500,8 @@ itself and asks nothing of their owners:
   hard limit is raised from then on, with the record, resize file and assignment `job resize` writes, made under
   the queue lock after the cycle's records are committed (lock order: the queue lock, then the records), never put
   back. One grow takes at most `grow_factor` times the limit, so a leak or a trend fit takes room by steps a cycle
-  apart, not all at once. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
+  apart, not all at once. A job whose owner gave it a RAM size with `job resize` while it ran has a soft limit the
+  loop set lifted to its hard limit as far as the room allows, whether or not it presses it. A job held at its soft limit (its `memory.events` `high` count grew: it makes no progress)
   has the soft limit doubled, not raised by `grow_factor`, the loop's next cycle comes at `pilot_sample_interval_s`,
   and a soft limit that would reach 95% of the hard limit is lifted instead. That count also makes the job's stall
   its own (not host memory pressure), like a stall at its hard limit. Such a job's record gets `soft_capped`: its peak
@@ -564,6 +573,15 @@ With `auto_resize` off, two tools let a job's owner give room back:
       so between the steps it is never counted below its real limit. A restart of the job reads the new limit
       from its assignment file, and each cycle the loop lowers a resized job's `memory.max` again if a starting
       scope set the old one. It is counted at the new limit from the next cycle.
+    - A soft limit (`memory.high`) the loop gave it is not lifted by the resize: lifting it counts the job higher,
+      and only the loop, between measuring the room and releasing held jobs, knows whether the host has that room.
+      A `--ram` resize (its own size or less, at or above its use) marks the job so the loop lifts the soft limit
+      to the new hard limit as soon as the room allows (part way as room frees before that) and never cuts it
+      again; until then it is held and counted at the soft limit, and the reply says so in plain words, with the
+      room that takes and the room at the loop's last cycle. A `--cpus`-only resize leaves the soft limit to the
+      loop's usual grow, and the reply says that too. While the job is held at a soft limit no higher than its new
+      hard limit, its stall and file refaults are against that soft limit, which the resize does not lower, so they
+      do not refuse it.
     - Its verdict, if it later goes over its limit, names the limit it ended under (its cgroup's `memory.max` at
       its end), and its record keeps that limit.
   - A pilot is refused (it is measuring; the loop shrinks it, above).

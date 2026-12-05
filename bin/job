@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -2446,6 +2446,29 @@ class Admission:
         finally:
             con.row_factory = None
 
+    def whole_run_peak(self, con, q):
+        """The RAM a whole run of the job is known to need, or None: the highest RAM peak of an earlier complete run
+        of its task here (exited 0, measured at least LIKE_MIN_SAMPLES times, never held at a soft limit, whose peak
+        may be that limit rather than its need), from the same session's runs when it has any, else any session's,
+        and of the run its size was taken from (--like) when that was such a run. A pilot stopped at its time limit
+        is not a whole run. The part of this run seen so far says nothing about its later phases; this does."""
+        ok = ("ended IS NOT NULL AND how = 'exit' AND exit = 0 AND soft_capped IS NULL AND peak_samples >= ? AND "
+              "peak_ram > 0")
+        best = None
+        for same in ((True, False) if q.get("session") else (False,)):
+            r = con.execute("SELECT MAX(peak_ram) FROM jobs WHERE task = ? AND token != ? AND %s%s" % (
+                ok, " AND session = ?" if same else ""),
+                (q.get("task"), q["token"], LIKE_MIN_SAMPLES) + ((q["session"],) if same else ())).fetchone()
+            if r and r[0]:
+                best = r[0]
+                break
+        if q.get("like_from") and q.get("like_from") != q["token"]:
+            r = con.execute("SELECT peak_ram FROM jobs WHERE token = ? AND %s" % ok,
+                            (q["like_from"], LIKE_MIN_SAMPLES)).fetchone()
+            if r and r[0]:
+                best = max(best or 0, r[0])
+        return best
+
     def find(self, con, ref):
         """The record a --like names: a token, or HOST#ID for the newest job with that id here."""
         con.row_factory = sqlite3.Row
@@ -2641,6 +2664,14 @@ def _measure_from_env():
 def _is_soft(x):
     """A resize entry the loop wrote for a soft limit; these live in the queue file only, never in the resize file."""
     return isinstance(x, dict) and "soft_limit" in x
+
+
+def _owner_ram_resize(q):
+    """Whether the job's owner gave it a RAM size with job resize while it ran: that size is then the owner's word for
+    what the whole run needs, so the loop never cuts the job to a soft limit and lifts one it set before (TASK-003.12).
+    A --cpus-only resize says nothing about RAM; an entry from before 0.9.3, which does not say, counts as naming it."""
+    return any(isinstance(x, dict) and not x.get("auto") and x.get("state") == "released"
+               and x.get("ram_named", True) for x in q.get("resized") or [])
 
 
 def _no_soft(resized):
@@ -3116,7 +3147,7 @@ def host_resize(req):
     t, token, q = _resize_target(adm, tid, req)
     old = dict(q["size"])
     new = dict(old, **{k: v for k, v in (("ram", ram), ("cpus", cpus)) if v is not None})
-    capacity = change = undo = None
+    capacity = change = undo = soft = None
     if q["state"] == "held":
         capacity = _capacity(_measure_from_env())
     elif _task_status(t) in IN_FLIGHT:
@@ -3124,7 +3155,7 @@ def host_resize(req):
         try:
             if _ended_record(con, token):
                 raise JobError("task %d has ended; nothing to resize" % tid)
-            change, undo = _resize_running(settings, con, q, old, new)
+            change, undo, soft = _resize_running(settings, con, q, old, new)
         finally:
             con.close()
     elif _task_status(t) == "Stashed":  # released this cycle and not yet enqueued, or about to be held again
@@ -3151,7 +3182,8 @@ def host_resize(req):
                 if q["state"] == "held":
                     change, used = _resize_held(settings, con, q, new, capacity)
                 resized = (q.get("resized") or []) + [{"t": time.time(), "state": q["state"], "from": {
-                    "cpus": old["cpus"], "ram": old["ram"]}, "to": {"cpus": new["cpus"], "ram": new["ram"]}}]
+                    "cpus": old["cpus"], "ram": old["ram"]}, "to": {"cpus": new["cpus"], "ram": new["ram"]},
+                    "ram_named": ram is not None}]
                 before = dict({k: q.get(k) for k in change if k in RECORD_FIELDS}, token=token, size=old,
                               resized=q.get("resized") or None)
                 # The RAM limit was lowered first (above); then the record, then the resize file, which is what the
@@ -3183,13 +3215,29 @@ def host_resize(req):
                 os.utime(adm.path("queue"))  # the loop wakes on a change here, so a held job is looked at again now
             except OSError:
                 pass
-            return dict(change, id=tid, token=token, state=q["state"], was=old, size=new, host=host,
-                        checked_against=used)
+            reply = dict(change, id=tid, token=token, state=q["state"], was=old, size=new, host=host,
+                         checked_against=used)
+            if soft:
+                reply["soft_limit"] = _soft_limit_reply(settings, adm, soft, change["memory_max"], ram is not None)
+            return reply
         finally:
             os.close(fd)
     finally:
         if undo and not done:
             undo()
+
+
+def _soft_limit_reply(settings, adm, soft, limit, named):
+    """What job resize tells its caller about a running job's soft limit, which it does not lift (_resize_running):
+    the soft limit, the hard limit the loop lifts it to, the RAM room that takes (the job is counted at its soft limit
+    or its use now, if more, until then), the room at the loop's last cycle and how old that is, and whether the loop
+    will lift it (a --ram resize; a --cpus-only one leaves it to the loop's usual grow)."""
+    counted = max(soft["high"], soft["current"])
+    snap = adm.read_json(adm.path("room.json")) or {}
+    room = ((snap.get("room") or {}).get("ram") or {}).get("room")
+    return {"high": soft["high"], "by_loop": soft["by_loop"], "limit": limit, "need": max(0, limit - counted),
+            "room": room, "room_age": (time.time() - snap["written"]) if snap.get("written") else None,
+            "interval": settings["sample_interval_s"], "lifts": named and limit > soft["high"]}
 
 
 def _resize_held(settings, con, q, new, capacity):
@@ -3220,7 +3268,15 @@ def _resize_running(settings, con, q, old, new):
     """A running job may only shrink. Its RAM limit is never raised: a CPU-only resize keeps the limit it runs under,
     and a RAM shrink gives it a lower limit that still covers its measured peaks and its use now, written to its
     cgroup's memory.max at once (it is counted at that from the loop's next cycle). Its CPU threads may not go under
-    its measured CPU peak. Returns (change, undo), undo putting the old RAM limit back."""
+    its measured CPU peak.
+
+    A soft limit (memory.high) the loop gave it is not lifted here: lifting it counts the job higher, and only the loop
+    knows, between measuring the room and releasing held jobs, whether the host has that room. A --ram resize marks
+    the job (_owner_ram_resize) so the loop lifts it as soon as the room allows and never cuts it again; the reply
+    says the soft limit stays until then (TASK-003.12). While the job is held at a soft limit no higher than the new
+    limit, its stall and refaults are against that soft limit, which this resize does not lower, so they do not
+    block it. Returns (change, undo, soft), undo putting the old RAM limit back, soft the soft limit in force on its
+    cgroup now (or None) and what it uses now."""
     if new["ram"] > old["ram"] or new["cpus"] > old["cpus"]:
         raise JobError("a running job can only shrink (it has %g CPU threads and %s RAM); to grow it, kill it and "
                        "submit it again with the larger size" % (old["cpus"], _gbs(old["ram"])))
@@ -3241,12 +3297,15 @@ def _resize_running(settings, con, q, old, new):
         raise JobError("its RAM limit is not known (no recorded limit, and its cgroup's memory.max reads none); "
                        "not resized")
     limit_now = min(known)  # the limit it runs under now
+    high = _read_cg_int(job_cg, "memory.high")  # "max" (no soft limit) reads None
+    soft = {"high": high, "current": _read_cg_int(job_cg, "memory.current") or 0,
+            "by_loop": bool(q.get("memory_high"))} if high else None
     peak_cpu = r[2] or 0.0
     if new["cpus"] < old["cpus"] and new["cpus"] < peak_cpu - 1e-9:
         raise JobError("--cpus %g is under its measured CPU use, %.2f threads at its peak; the smallest accepted is "
                        "--cpus %g" % (new["cpus"], peak_cpu, math.ceil(peak_cpu * 100 - 1e-9) / 100))
     if new["ram"] == old["ram"]:  # only its CPU threads change: it keeps the RAM limit it runs under
-        return {"memory_max": limit_now, "ram_counted": limit_now, "was_memory_max": q.get("memory_max")}, None
+        return {"memory_max": limit_now, "ram_counted": limit_now, "was_memory_max": q.get("memory_max")}, None, soft
     limit = ram_limit(settings, new["ram"])
     if limit > limit_now:
         raise JobError("--ram %s gives a RAM limit of %s, above the limit it runs under now, %s (ram_hard_factor has "
@@ -3278,12 +3337,15 @@ def _resize_running(settings, con, q, old, new):
         full60 = float(m.cgroup_pressure(job_cg)["full"]["avg60"])
     except (OSError, KeyError, ValueError):
         full60 = None
-    if refault is not None and q.get("refault") is None:
+    if soft and soft["high"] <= limit:
+        pass  # held at a soft limit under the new limit: its stall and refaults are against that, which stays
+    elif refault is not None and q.get("refault") is None:
         raise JobError("its file refaults have not been sampled by the admission loop yet; try again after its next "
                        "cycle (about %d s)" % settings["sample_interval_s"])
-    why = _shrink_blocked(full60, None if refault is None else refault > q["refault"])
-    if why:
-        raise JobError("not shrunk now: %s; nothing changed" % why)
+    else:
+        why = _shrink_blocked(full60, None if refault is None else refault > q["refault"])
+        if why:
+            raise JobError("not shrunk now: %s; nothing changed" % why)
     _set_memory_max(job_cg, limit)
     token = q["token"]
 
@@ -3305,7 +3367,7 @@ def _resize_running(settings, con, q, old, new):
                 _set_memory_max(job_cg, back)
         except Exception as e:  # noqa: BLE001  (it runs in a finally: it must never hide the refusal it undoes)
             sys.stderr.write("job resize: could not put the RAM limit of %s back: %s\n" % (token, e))
-    return {"memory_max": limit, "ram_counted": limit, "was_memory_max": q.get("memory_max")}, undo
+    return {"memory_max": limit, "ram_counted": limit, "was_memory_max": q.get("memory_max")}, undo, soft
 
 
 HOW_LABEL = {"exit": "exit", "memory_limit": "memory limit", "host_oom": "host out of memory", "sigkill": "killed",
@@ -3795,11 +3857,22 @@ class Loop:
         file pages back. The count is lowered only when that saves at least auto_shrink_min_saving of it. A job grown in the last oversize_after_min is not shrunk (it needed the room
         lately), and one whose shrink was refused is tried again only after auto_resize_retry_min. A pilot's GPU count
         is left as it is: GPU memory has no limit to hold it to, and a pilot may load its data before it uses a GPU.
+
+        A job that is not a pilot is cut below its declared size only on evidence over a whole run (TASK-003.12): what
+        it has used so far may be an early phase (file copies before a fit), and a later phase that needs its size
+        would sit at the soft limit making no progress whenever the host has no room to raise it. So the cut never
+        goes under what an earlier complete run of its task needed (Admission.whole_run_peak) times margins.ram, and
+        with no such run it is not cut at all: its size is the only measure of its whole run. Nor is a job cut that
+        was held at a soft limit already in this run (its use so far proved too low a guide once), or one whose
+        owner gave it a RAM size with job resize while it ran (_owner_ram_resize). A pilot, which has no size of its
+        own (it is released at all the room), is cut by its use as before.
         Returns True when it shrank."""
         pilot = q.get("pilot")
         after = self.s["pilot"]["shrink_after_min"] if pilot else self.s["oversize_after_min"]
         if (status != "Running" or not q.get("started") or (q.get("constraints") or {}).get("in_containers")
                 or now - q["started"] < 60 * after or p["n"] < LIKE_MIN_SAMPLES):
+            return False
+        if not pilot and (q.get("soft_capped") or _owner_ram_resize(q)):
             return False
         grows = [r.get("t") or 0 for r in q.get("resized") or [] if isinstance(r, dict) and r.get("auto") == "grow"]
         if grows and now - max(grows) < 60 * self.s["oversize_after_min"]:
@@ -3814,7 +3887,15 @@ class Loop:
             return False
         limit_now = min(limits)
         counted_now = q.get("memory_high") or limit_now
-        projected = _ram_at_total(q.get("progress") or []) or 0
+        whole = 0
+        if not pilot:
+            try:
+                whole = self.adm.whole_run_peak(con, q) or 0
+            except sqlite3.Error:
+                return False  # its history can't be read: not cut
+            if not whole:
+                return False  # no complete run of its task: its size is the only measure of its whole run
+        projected = max(_ram_at_total(q.get("progress") or []) or 0, whole)
         kernel_peak = _read_cg_int(os.path.join(path, "job"), "memory.peak") or 0
         use, cache = (u or {}).get("need") or 0, (u or {}).get("cache") or 0
         s = self.s
@@ -3850,6 +3931,9 @@ class Loop:
                     self.adm.save(q)
                 high = None
             projected = _ram_at_total(q.get("progress") or []) or 0
+            # its owner gave it a RAM size with job resize while it ran: a soft limit the loop set before is lifted
+            # (to its hard limit, as far as the room allows), whether or not it presses it now (TASK-003.12)
+            lift = bool(high) and not q.get("pilot") and _owner_ram_resize(q)
             if high:
                 limit = high
                 # held at its soft limit: memory.events high grew and it stalls (no swap, so its own memory can't go
@@ -3857,7 +3941,7 @@ class Loop:
                 # kernel drops clean file cache without a stall, so that is not held
                 held = bool(psi.get("at_limit")) and max(psi.get("full10") or 0, psi.get("full60") or 0) >= \
                     self.s["grow_stall_pct"]
-                pressing = held or need >= self.s["grow_at_fraction"] * limit
+                pressing = held or lift or need >= self.s["grow_at_fraction"] * limit
                 self.throttled = self.throttled or held
                 if held and not q.get("soft_capped"):
                     q["soft_capped"] = now  # its peak may be its soft limit, not its need: not a --like source
@@ -3876,6 +3960,8 @@ class Loop:
             counted = self._counted(q, now)["ram_counted"]
             # at most this per grow, so a trend fit or a leak takes room by steps; a job held at its soft limit doubles
             want = limit * (2.0 if high and held else self.s["grow_factor"])
+            if lift:
+                want = max(want, u["limit"])
             new_limit = _whole_pages(int(min(want, counted + max(0, self.room["ram"]["room"]))))
             if high and new_limit >= 0.95 * u["limit"]:  # as far as its hard limit: lift the soft limit
                 if new_limit >= u["limit"] or u["limit"] - counted <= max(0, self.room["ram"]["room"]):
@@ -5178,11 +5264,40 @@ def cmd_resize(args):
         if isinstance(c, dict):
             text += " (not under the RAM peak of %s of #%s, session %s, an earlier run of the task)" % (
                 _gbs(c.get("peak_ram") or 0), c.get("id"), c.get("session") or "?")
-    else:
+    elif not isinstance(r.get("soft_limit"), dict):
         text += "; its RAM limit is now %s%s, and it is counted at that from the admission loop's next cycle" % (
             _gbs(r["memory_max"]), " (was %s)" % _gbs(r["was_memory_max"]) if r.get("was_memory_max") else "")
+    else:
+        text += "; its RAM limit is now %s%s. %s" % (
+            _gbs(r["memory_max"]), " (was %s)" % _gbs(r["was_memory_max"]) if r.get("was_memory_max") else "",
+            _soft_limit_text(r["soft_limit"], args.host, args.id, r))
     print(text)
     return 0
+
+
+def _soft_limit_text(s, host, tid, r):
+    """job resize's plain words on a running job's soft limit, which the resize itself never lifts (TASK-003.12)."""
+    what = "Its soft limit (memory.high) of %s%s" % (_gbs(s["high"]), ", set by the admission loop," if s.get("by_loop")
+                                                     else "")
+    if s["limit"] <= s["high"]:
+        return ("%s is at or above its new RAM limit, so it holds nothing now; the loop removes it at its next cycle"
+                % what)
+    room = s.get("room")
+    seen = "" if room is None else " (%s free at its last cycle%s)" % (
+        _gbs(max(0, room)), "" if s.get("room_age") is None else ", %s ago" % _fmt_dur(s["room_age"]))
+    if not s.get("lifts"):
+        return ("%s was NOT lifted and stays: the job is held at it and counted there until the loop raises it, "
+                "which it does only while the job presses it and the host has room. A --cpus-only resize does not "
+                "lift it; job resize %s %s --token %s --ram %s does, as soon as the host has room" % (
+                    what, host, tid, r["token"], _size_arg(r["size"]["ram"])))
+    if room is not None and room >= s["need"]:
+        when = ("the loop lifts it at its next cycle (about %d s) if the %s of RAM room that takes is still free%s"
+                % (s["interval"], _gbs(s["need"]), seen))
+    else:
+        when = ("the loop lifts it when this host has %s of RAM room for it%s, raising it part way as room frees "
+                "before that" % (_gbs(s["need"]), seen or " (the room at its last cycle is not known)"))
+    return ("%s was NOT lifted by this resize and stays for now: the job is held at it, and counted there, until "
+            "%s. The loop will not cut it again" % (what, when))
 
 
 def cmd_admission(args):
