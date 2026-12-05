@@ -7,7 +7,7 @@ status: In Progress
 assignee:
   - '@claude'
 created_date: '2026-12-05T18:22:00Z'
-updated_date: '2026-12-05T20:01:00Z'
+updated_date: '2026-12-05T20:06:00Z'
 labels: []
 dependencies: []
 parent_task_id: TASK-003
@@ -63,4 +63,6 @@ Set aside by the coordinator: legacy pre-0.9.3 owner entries count as naming RAM
 2026-12-05 2:33 PM ET tests: python3 -m unittest discover -s tests at nice 0, outside job: Ran 383 tests, OK (skipped=12).
 
 2026-12-05 3:01 PM ET, coordinator's last round: (A) the no-whole-run fallback is now a note, not an ALERT: kind oversize_unmeasured with notice: true, which job wait prints once ('job: HOST#ID note: admission: ...') and keeps waiting; it says the peak covers only the part of the run seen so far and a later phase may need the declared size, and gives no --ram (a resize to that peak would lower the hard limit under that phase); q['oversize'] is not set, so job room shows no size either. An older client treats it as an ALERT, with the same wording and no command. (B) a raise driven only by _soft_target (not held, not pressing) goes to the target and no further. Docs: usage.md says a non-pilot with no complete run as large is lifted straight to its hard limit. Tests: python3 -m unittest discover -s tests at nice 0, outside job: Ran 384, 1 failure, test_the_loop_restarts_into_changed_settings (a timing test of the loop restarting on a settings change, which this change does not touch; it passed in the 2:33 PM full run and 3 of 3 runs alone).
+
+2026-12-05 3:06 PM ET: merged to main (c6b07a7), VERSION 0.9.3. Local suite at nice 0: 384 run, 1 timing failure (test_the_loop_restarts_into_changed_settings) that passed 5/5 on its own. Remote suite JOB_TEST_HOST=sttp2: Ran 12 OK (skipped=1). Installed on local and sttp2 at 3:02 PM ET (sttp2 loop re-executed into 0.9.3, heartbeat current, NRestarts 0), then sttp1 at 3:05 PM ET (same checks). Full review: Claude Sonnet 5.5 (sonnet) at high, two passes; findings fixed except per-cycle query cost and two cosmetic items (set aside).
 <!-- SECTION:NOTES:END -->
