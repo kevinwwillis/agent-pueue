@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-06T16:23:00Z'
+updated_date: '2026-12-06T16:45:00Z'
 labels:
   - bug
   - admission
@@ -23,3 +24,9 @@ Seen 2026-12-06 11:22 AM ET on sttp1 (reported by the Hanson Du session).
 - Effect: sttp1 showed 0.0 GB free to admit, and six jobs of another task were held on RAM. Those two jobs accounted for about 83 GB of the admission count against under 2 GB of measured use.
 - Likely fix (a guess, not checked): base growth and the resize floor on anon plus unevictable memory (memory.stat anon, or memory.current minus reclaimable file), not on memory.peak, which includes page cache.
 <!-- SECTION:DESCRIPTION:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-06 11:30 AM ET correction: the SH-121.03.06 case (job 2027) is not part of this defect. It was a --pilot, which is admitted with all free RAM by design and cut to its peak after a few minutes (job history: cut from 40.5 GB to 1.1 GB). Only the O1393-rsync file-cache growth stands.
+<!-- SECTION:NOTES:END -->
