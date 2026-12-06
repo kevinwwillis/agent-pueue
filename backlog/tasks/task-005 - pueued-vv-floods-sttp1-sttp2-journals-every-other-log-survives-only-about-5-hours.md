@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-11-14T14:24:00Z'
-updated_date: '2026-12-06T12:08:00Z'
+updated_date: '2026-12-06T21:00:00Z'
 labels: []
 dependencies: []
 priority: high
@@ -35,4 +35,6 @@ Found 2026-11-14 09:23 ET by the TARS/MO manager. pueued.service on sttp1 and st
 2026-11-29 12:36 PM ET (data-org manager): sttp1 / at 98% (46 GB free): /var/log/syslog.1 140,188,326,825 B (rotated 11-29 00:21 ET) plus syslog 19.8 GB since, almost all pueued -vv dumps (953 GB more was a separate runaway test, sent to its owner). Done: (1) sttp1 got the same rsyslog stopgap as sttp2 (/etc/rsyslog.d/10-drop-pueued.conf, rsyslogd -N1 ok, rsyslog restarted; syslog then grew 3,771 B in 30 s). (2) The real fix is in place on both servers without a restart: ~/.config/systemd/user/pueued.service ExecStart now has no -vv (backup pueued.service.bak-20261129), daemon-reload done, pueued left running; it takes effect at pueued's next start (a restart kills running tasks, so not forced). No installer in this repo writes the unit (searched bin/, scripts; the units date from 2026-11-05 by hand), so AC #1's installer part has nothing to change. Left: sttp1 syslog.1 (140 GB) not deleted (Kevin's delete OK was for sttp2's); remove both rsyslog filters once pueued has restarted without -vv and the journal is checked.
 
 2026-12-06 7:08 AM ET (TARS/MO manager): sttp2's pueued (PID 2826, started 2026-11-18 5:03 PM ET) still runs with -vv: each Status request dumps the whole task list, 71,835 journal lines in the 6:58 AM ET minute (the next program had 114). sttp2's journal now reaches back only to 6:13 AM ET: 100 journal files of 8 MB (journald's default file limit), 13 of them system files. Effect today: the research-tracking restore drill failed at 5:04 AM ET and its error text was already gone at 6:58 AM ET (research-context TASK-371). The unit file has no -vv; the fix still waits on pueued's next start.
+
+2026-12-06 3:59 PM ET (MIO manager): still live on sttp2. pueued -vv (PID 2826, up since 2026-11-18 5:03 PM ET) wrote 150,000 journal lines in 2 minutes (about 1,250 per second, task-list dumps), against 143 for the next source. The 4G journal now reaches back only to 3:03 PM ET today, under an hour. Cost today: the 2:21 AM ET failure of the Oracle auth restore drill left no journal lines, so the cause had to be found by running the drill again (docs-source TASK-21).
 <!-- SECTION:NOTES:END -->
