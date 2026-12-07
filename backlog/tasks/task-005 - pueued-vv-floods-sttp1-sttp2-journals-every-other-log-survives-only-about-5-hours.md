@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-11-14T14:24:00Z'
-updated_date: '2026-12-07T19:35:00Z'
+updated_date: '2026-12-07T23:21:00Z'
 labels: []
 dependencies: []
 priority: high
@@ -39,4 +39,6 @@ Found 2026-11-14 09:23 ET by the TARS/MO manager. pueued.service on sttp1 and st
 2026-12-06 3:59 PM ET (MIO manager): still live on sttp2. pueued -vv (PID 2826, up since 2026-11-18 5:03 PM ET) wrote 150,000 journal lines in 2 minutes (about 1,250 per second, task-list dumps), against 143 for the next source. The 4G journal now reaches back only to 3:03 PM ET today, under an hour. Cost today: the 2:21 AM ET failure of the Oracle auth restore drill left no journal lines, so the cause had to be found by running the drill again (docs-source TASK-21).
 
 2026-12-07 2:36 PM ET (TARS/MO manager): worse on sttp2. pueued (pid 2826, up 18.9 days, still 'pueued -vv') writes 75,000 journal entries a minute, journald's rate cap (14:23-14:31: 37,500-75,001 per minute, about 46 characters each), and journald drops 130,000-210,000 more of its messages every 30 s ('Suppressed ... from user@1000.service'). The journal (1.3 GB) now reaches back only to 1:47 PM ET, about 48 minutes, for every service on sttp2. Real cost today: the Meeting Ops unit logs of the Dec 6 releases (research-context TASK-372) could not be read for a release record.
+
+2026-12-07 6:21 PM ET (seen from MIO work, not fixed): sttp2 pueued (pid 2826, jge, started 2026-11-18 5:03 PM ET, /home/jge/.local/bin/pueued -vv) wrote 3.07 M journal lines in the 5 PM hour and 187,500 in the 2 minutes to 6:21 PM (~94k/min), multi-line task-state dumps (fields like envs: "hidden", result: Success); none earlier today by the hourly count. journald was at ~72% CPU and rsyslogd ~55% on a box at load 25-34 on 20 threads. The daemon's state holds 1,307 tasks. Nothing was changed.
 <!-- SECTION:NOTES:END -->
