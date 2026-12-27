@@ -6597,7 +6597,7 @@ def build_parser():
         q.add_argument("--cwd", default=None, help="working directory on the host (default: here for local, home for remote)")
         q.add_argument("--script", default=None, metavar="FILE", help="read the command from FILE instead of after --")
         q.add_argument("--env", action="append", metavar="NAME[=VALUE]",
-                       help="pass this variable to the job (repeatable); only a small fixed set is passed otherwise")
+                       help="pass this variable to the job (repeatable); otherwise it gets the host's /etc/environment and a small fixed set")
         q.add_argument("--normal-priority", action="store_true",
                        help="run the job at normal CPU and disk priority instead of nice 19 / ionice idle")
         a = q.add_argument_group("size and constraints, for admission hosts and auto (docs/admission.md)")
