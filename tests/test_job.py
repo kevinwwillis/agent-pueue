@@ -608,6 +608,24 @@ class RegressionTests(Base):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("secret=none passed=yes", p.stdout)
 
+    def test_host_environment_file_reaches_the_job(self):
+        path = os.path.join(self.d.dir, "environment")
+        with open(path, "w") as f:
+            f.write("# KMP_COMMENTED=1\nPATH=/nowhere\nKMP_AFFINITY=disabled  # no pinning\nexport DATA_DIR=\"/data/a b\"\n"
+                    "OVERRIDDEN=file\nnot a setting\nEMPTY=\n")
+        p = self.job("run", "local", "T-hostenv", "--poll", "0.3", "--env", "OVERRIDDEN=flag", "--",
+                     'echo "kmp=[$KMP_AFFINITY] data=[$DATA_DIR] over=[$OVERRIDDEN] empty=[${EMPTY-unset}] '
+                     'comment=[${KMP_COMMENTED-unset}]"; case "$PATH" in *nowhere*) echo badpath;; esac',
+                     JOB_TEST_ENVIRONMENT=path, KMP_AFFINITY="shell")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("kmp=[disabled] data=[/data/a b] over=[flag] empty=[] comment=[unset]", p.stdout)
+        self.assertNotIn("badpath", p.stdout.splitlines())
+
+    def test_no_host_environment_file(self):
+        p = self.job("run", "local", "T-nohostenv", "--poll", "0.3", "--", "echo ran",
+                     JOB_TEST_ENVIRONMENT=os.path.join(self.d.dir, "missing"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
 
 class MoreRegressionTests(Base):
     """More regression cases from code review."""

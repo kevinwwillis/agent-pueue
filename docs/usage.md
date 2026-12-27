@@ -469,12 +469,14 @@ when it fits. The design is [admission.md](admission.md). On such a host:
 
 ## The job's environment
 
-pueue stores each job's environment in its state file, so `job` passes only a
+A job starts with what its host sets in `/etc/environment`, as a login there
+does. pueue stores each job's environment in its state file, so `job` adds only a
 small fixed set of variables from the submitting shell (`PATH`, `HOME`, `USER`,
 `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TZ`, `TERM`, `TMPDIR`, the `XDG_*`
 directories), plus its own `JOB_TOKEN`, `JOB_TASK`, `JOB_SESSION`,
 `JOB_SUMMARY`, `JOB_SUBMITTED_FROM`. Pass anything else explicitly:
 `--env CUDA_VISIBLE_DEVICES=1`, or `--env NAME` to pass this shell's value.
+`--env` wins over `/etc/environment`, and so do the GPUs an admission host assigns.
 Activate conda or virtual environments inside the command itself.
 
 ## Sessions

@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.3"
+VERSION = "0.9.4"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -115,8 +115,9 @@ SCRIPT_KEEP_DAYS = 30
 POLL_LOCAL, POLL_REMOTE = 3.0, 20.0
 PUEUE_TIMEOUT = 60
 
-# Variables passed from the submitting shell into the job (pueue stores the
-# job's environment in its state file, so nothing else is passed; --env adds more).
+# Variables passed from the submitting shell into the job, on top of what the host's own
+# /etc/environment sets (pueue stores the job's environment in its state file, so nothing
+# else is passed; --env adds more).
 ENV_ALLOW = ("PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TERM", "TMPDIR",
              "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
@@ -143,6 +144,26 @@ def _pueue_base():
     if cfg:
         cmd += ["-c", cfg]
     return cmd
+
+
+def _host_environment():
+    """What this host sets for every login in /etc/environment (KMP_AFFINITY, a data folder...), read by pam_env's
+    rules: NAME=VALUE lines, an optional "export ", # starts a comment, one pair of quotes around the value goes."""
+    found = {}
+    try:
+        with open(os.environ.get("JOB_TEST_ENVIRONMENT") or "/etc/environment", errors="surrogateescape") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^#]*)", line)
+        if not m:
+            continue
+        value = m.group(2).rstrip()
+        if value[:1] in ("'", '"'):
+            value = value[1:-1] if len(value) > 1 and value[-1] == value[0] else value[1:]
+        found[m.group(1)] = value
+    return found
 
 
 def _with_local_bin(path):
@@ -993,8 +1014,8 @@ def host_submit(req, _admission_checked=False):
     os.chmod(script, 0o700)
     runner = _runner(script, req.get("normal_priority", False))
 
-    env = {k: v for k, v in os.environ.items()
-           if k in ENV_ALLOW or k.startswith("LC_")}
+    env = _host_environment()
+    env.update({k: v for k, v in os.environ.items() if k in ENV_ALLOW or k.startswith("LC_")})
     env["PATH"] = _with_local_bin(env.get("PATH"))
     if scope is not None:
         # the GPUs (by UUID, so CUDA's own device order does not matter) come from the assignment file;
