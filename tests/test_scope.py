@@ -238,6 +238,16 @@ class ScopeTests(Base):
         self.assertIn("cvd=GPU-11111111-2222-3333-4444-555555555555 order=PCI_BUS_ID "
                       "uuids=GPU-11111111-2222-3333-4444-555555555555 tf=true xla=true", p.stdout)
 
+    def test_gpu_assignment_wins_over_the_host_environment_file(self):
+        path = os.path.join(self.d.dir, "environment")
+        with open(path, "w") as f:
+            f.write("CUDA_DEVICE_ORDER=FASTEST_FIRST\nCUDA_VISIBLE_DEVICES=7\nKMP_AFFINITY=disabled\n")
+        gpu = "GPU-11111111-2222-3333-4444-555555555555"
+        for gpus, want in (([gpu], "cvd=[%s] order=[PCI_BUS_ID] kmp=[disabled]" % gpu), ([], "cvd=[] ")):
+            tid, token = self.submitted('echo "cvd=[$CUDA_VISIBLE_DEVICES] order=[$CUDA_DEVICE_ORDER] kmp=[$KMP_AFFINITY]"',
+                                        gpus=gpus, proc_env={"JOB_TEST_ENVIRONMENT": path})
+            self.assertIn(want, self.wait(tid, token).stdout)
+
     def test_no_gpu_asked_hides_every_gpu(self):
         tid, token = self.submitted('echo "cvd=[${CUDA_VISIBLE_DEVICES-unset}]"', gpus=[])
         p = self.wait(tid, token)

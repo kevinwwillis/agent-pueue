@@ -147,22 +147,27 @@ def _pueue_base():
 
 
 def _host_environment():
-    """What this host sets for every login in /etc/environment (KMP_AFFINITY, a data folder...), read by pam_env's
-    rules: NAME=VALUE lines, an optional "export ", # starts a comment, one pair of quotes around the value goes."""
+    """What this host sets for every login in /etc/environment (KMP_AFFINITY, a data folder...), read much as pam_env
+    does: NAME=VALUE lines, an optional "export ", # starts a comment, a backslash at the end of a line continues it,
+    one pair of quotes around the value goes. Spaces at the end of a value are dropped."""
     found = {}
     try:
-        with open(os.environ.get("JOB_TEST_ENVIRONMENT") or "/etc/environment", errors="surrogateescape") as f:
-            lines = f.read().splitlines()
+        with open(os.environ.get("JOB_TEST_ENVIRONMENT") or "/etc/environment", "rb") as f:
+            text = f.read().decode("utf-8", "replace")
     except OSError:
         return found
-    for line in lines:
+    for line in re.sub(r"\\\r?\n[ \t]*", "", text).splitlines():
         m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^#]*)", line)
         if not m:
             continue
-        value = m.group(2).rstrip()
+        name, value = m.group(1), m.group(2).rstrip()
+        if "\0" in value or "\ufffd" in value:
+            continue  # pueue takes only UTF-8, and one bad value must not refuse every submit
+        if name.startswith(("PUEUE_", "XDG_")):
+            continue  # pueue finds its daemon by these: the add must reach the one every other call reaches
         if value[:1] in ("'", '"'):
             value = value[1:-1] if len(value) > 1 and value[-1] == value[0] else value[1:]
-        found[m.group(1)] = value
+        found[name] = value
     return found
 
 

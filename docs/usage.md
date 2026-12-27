@@ -476,7 +476,8 @@ small fixed set of variables from the submitting shell (`PATH`, `HOME`, `USER`,
 directories), plus its own `JOB_TOKEN`, `JOB_TASK`, `JOB_SESSION`,
 `JOB_SUMMARY`, `JOB_SUBMITTED_FROM`. Pass anything else explicitly:
 `--env CUDA_VISIBLE_DEVICES=1`, or `--env NAME` to pass this shell's value.
-`--env` wins over `/etc/environment`, and so do the GPUs an admission host assigns.
+`--env`, the variables listed above and the GPUs an admission host assigns all win
+over `/etc/environment`. Its `PUEUE_*` and `XDG_*` settings are left out.
 Activate conda or virtual environments inside the command itself.
 
 ## Sessions
