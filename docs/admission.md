@@ -182,6 +182,12 @@ standard-library Python 3.8. An example for a 32-thread host with 256 GB RAM (il
 - Needs cgroup v2, kernel 5.19 or later (`memory.peak`), systemd 243 or later (scope `OOMPolicy`), and a user
   manager that outlives logins (lingering). `job admission <host> start` checks these with a test scope and
   refuses to start the loop when one is missing; there is no mode without limits.
+- `systemd-oomd` can kill healthy jobs, the loop or pueued. Ubuntu lets it kill part of an account when the whole
+  account's memory pressure stays over 50% for 20 s, and a busy disk alone can cause that with most RAM free.
+  Check with `oomctl`: `user@<uid>.service` of the account that runs the jobs should not be listed under memory
+  pressure. To turn it off, the host's admin adds a drop-in for `user@<uid>.service` with
+  `ManagedOOMMemoryPressure=auto` under `[Service]` and runs `systemctl daemon-reload`; nothing restarts. The RAM
+  limit of each job still applies.
 
 ## The admission loop
 
