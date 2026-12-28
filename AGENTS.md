@@ -28,7 +28,7 @@ when a job ends. Usage: `docs/usage.md`.
 | Work queue and open bugs | `backlog/` via the `backlog` CLI |
 | Usage and design | `docs/usage.md` |
 | Release notes | `CHANGELOG.md`, generated from Conventional Commits and `vX.Y.Z` tags: `git-cliff -o CHANGELOG.md && markdownlint-cli2 --fix CHANGELOG.md`. Never hand-edit. |
-| Docs hygiene | `markdownlint-cli2 && lychee --no-progress --offline --include-fragments --exclude-path node_modules --exclude-path backlog --exclude-path docs/archive **/*.md` runs markdownlint-cli2 and lychee (offline link check). Run it before committing documentation. |
+| Docs hygiene | `markdownlint-cli2 && lychee --no-progress --offline --include-fragments --exclude-path node_modules --exclude-path backlog --exclude-path docs/archive '**/*.md'` runs markdownlint-cli2 and lychee (offline link check). Run it before committing documentation. |
 
 Commit messages follow Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:` ...) because the changelog is generated from them.
 <!-- ORG-STACK RECORDS END -->
