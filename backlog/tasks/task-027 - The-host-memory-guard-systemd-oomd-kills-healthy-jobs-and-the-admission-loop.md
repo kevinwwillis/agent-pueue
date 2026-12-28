@@ -1,9 +1,10 @@
 ---
 id: TASK-027
 title: The host memory guard (systemd-oomd) kills healthy jobs and the admission loop
-status: In Progress
+status: To Do
 assignee: []
 created_date: '2026-12-28T13:54:06Z'
+updated_date: '2026-12-28T19:08:14Z'
 labels: []
 dependencies: []
 priority: high
@@ -21,3 +22,9 @@ ordinal: 54000
 - [ ] #1 On every admission host systemd-oomd no longer watches the account that runs the jobs, and running jobs were not disturbed
 - [ ] #2 The docs name this host setting and how to check it
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-28 2:08 PM ET: handed to the owner of the hosts, who decides the fix and applies it. No host change was made from here. This task waits for their answer; what stays here is any change job itself needs.
+<!-- SECTION:NOTES:END -->
