@@ -4,7 +4,7 @@ title: The host memory guard (systemd-oomd) kills healthy jobs and the admission
 status: To Do
 assignee: []
 created_date: '2026-12-28T13:54:06Z'
-updated_date: '2026-12-28T19:08:14Z'
+updated_date: '2026-12-28T19:12:13Z'
 labels: []
 dependencies: []
 priority: high
@@ -27,4 +27,6 @@ ordinal: 54000
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-28 2:08 PM ET: handed to the owner of the hosts, who decides the fix and applies it. No host change was made from here. This task waits for their answer; what stays here is any change job itself needs.
+
+2026-12-28 2:12 PM ET: the host owner accepted, diagnosed both kills and is asking for the decision. Waiting for their result.
 <!-- SECTION:NOTES:END -->
