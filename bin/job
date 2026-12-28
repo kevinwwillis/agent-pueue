@@ -2332,7 +2332,7 @@ RECORD_FIELDS = ("token", "task", "session", "host", "pueue_id", "grp", "submitt
 HOLD_FIELDS = ("id", "name", "card", "size", "start", "ended", "how", "ram")
 PROGRESS_KEEP = 200     # progress points kept per job
 PROGRESS_FIT = 20       # the projected end comes from the rate over the last this many points
-PROGRESS_BURST = 5      # a first step this many times faster than the rest was skipped work, not its rate
+PROGRESS_BURST = 20     # a step this many times faster than the usual pace was skipped work, not its rate
 PROGRESS_SILENT = 3     # no projected end once silent for this many times its longest recent step
 LIKE_MIN_SAMPLES = 3  # a --like source must have been measured at least this many times while it ran
 
@@ -2642,7 +2642,7 @@ def _read_progress(token):
             done, total = float(parts[0]), float(parts[1])
         except ValueError:
             continue
-        if total > 0 and 0 <= done <= total:
+        if 0 <= done <= total and 0 < total < float("inf"):
             return done, total
     return None
 
@@ -2657,28 +2657,34 @@ def _slope(xs, ys):
 
 def _projected_end(points, now=None):
     """When a job will reach its total at its recent rate, or None when that is not known: points are
-    [t, done, total, ram]. Units it skipped at its start (done by an earlier run) do not set the rate. The time since
-    its last point counts: the end is never before now, and a job silent for much longer than between its recent
-    points has no known rate."""
+    [t, done, total, ram]. Its usual pace is the one it spent most of its time at; a step far faster than that was
+    skipped work (done by an earlier run) and does not set the rate. A drop in done starts the series again. With now,
+    the time since its last point counts: the end is never before now, and a job silent for much longer than between
+    its recent points has no known rate."""
     recent = points[-PROGRESS_FIT:]
-    if len(recent) < 2:
+    for i in range(len(recent) - 1, 0, -1):
+        if recent[i][1] < recent[i - 1][1]:
+            recent = recent[i:]
+            break
+    steps = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(recent, recent[1:]) if b[0] > a[0]]  # (seconds, units)
+    if not steps:
         return None
-
-    def pace(a, b):
-        return (b[1] - a[1]) / max(b[0] - a[0], 1e-9)
-    while len(recent) > 2 and pace(recent[0], recent[1]) > PROGRESS_BURST * pace(recent[1], recent[-1]) > 0:
-        recent = recent[1:]
-    rate = _slope([p[0] for p in recent], [p[1] for p in recent])
-    if not rate or rate <= 0:
+    half, usual = sum(dt for dt, _ in steps) / 2, 0.0
+    for dt, n in sorted(steps, key=lambda x: x[1] / x[0]):
+        usual, half = n / dt, half - dt
+        if half <= 0:
+            break
+    steps = [(dt, n) for dt, n in steps if n / dt <= PROGRESS_BURST * usual]
+    rate = sum(n for _, n in steps) / sum(dt for dt, _ in steps) if steps else 0
+    if rate <= 0:
         return None
-    t, done, total = recent[-1][0], recent[-1][1], recent[-1][2]
-    end = t + (total - done) / rate
-    if now is None or done >= total:
+    t, left = recent[-1][0], max(0.0, recent[-1][2] - recent[-1][1])
+    end = t + left / rate
+    if now is None:
         return end
-    if now - t > PROGRESS_SILENT * max(b[0] - a[0] for a, b in zip(recent, recent[1:])):
+    if now - t > PROGRESS_SILENT * max(dt for dt, _ in steps):
         return None
-    step = min(max(recent[-1][1] - recent[-2][1], 0), total - done)
-    return max(end, now + (total - done - step) / rate)  # overdue: its next units land now at the earliest
+    return max(end, now + max(0.0, left - steps[-1][1]) / rate)  # overdue: its next units land now at the earliest
 
 
 def _ram_at_total(points):
@@ -3791,6 +3797,8 @@ class Loop:
         """Add the job's newest progress line; project its end; ALERT when its RAM trend passes its limit."""
         got = _read_progress(q["token"])
         if got is None:
+            if q.get("progress"):  # its file is gone or unreadable: the time since its last point still counts
+                q["projected_end"] = _projected_end(q["progress"], now)
             return
         pts = q.setdefault("progress", [])
         if pts and pts[-1][1] == got[0] and pts[-1][2] == got[1]:

@@ -369,6 +369,41 @@ class ClientTests(unittest.TestCase):
         pts += [[15.0 + 100 * i, 2095.0 + i, 2500.0, GB] for i in range(1, 4)]
         self.assertAlmostEqual(self.j._projected_end(pts, 320.0), 315.0 + 402 * 100)
 
+    def test_projected_end_leaves_out_skipped_units_wherever_they_come(self):
+        def end(head):
+            pts = [[t, d, 2500.0, GB] for t, d in head]
+            t, d = head[-1]
+            pts += [[t + 100.0 * i, d + i, 2500.0, GB] for i in range(1, 5)]
+            return self.j._projected_end(pts, t + 405), t + 400 + (2500 - d - 4) * 100
+        for head in ([(0.0, 0.0), (15.0, 1.0), (30.0, 2095.0)], [(0.0, 0.0), (10.0, 100.0), (20.0, 2000.0)],
+                     [(0.0, 0.0), (100.0, 1.0), (200.0, 2.0), (210.0, 1500.0)]):
+            got, want = end(head)
+            self.assertLess(abs(got - want), 0.2 * want, head)  # a quick first unit counts too
+
+    def test_projected_end_of_uneven_units_counts_them_all(self):
+        pts, t = [[0.0, 0.0, 20.0, GB]], 0.0
+        for i in range(1, 11):
+            t += 10 if i % 2 else 100
+            pts.append([t, float(i), 20.0, GB])
+        self.assertAlmostEqual(self.j._projected_end(pts, t), t + 10 * 55)
+
+    def test_projected_end_after_a_restart_or_at_the_total(self):
+        pts = [[10.0 * i, 10.0 * i, 100.0, GB] for i in range(6)]
+        pts += [[60.0 + 10 * i, 5.0 * i, 100.0, GB] for i in range(10)]
+        self.assertAlmostEqual(self.j._projected_end(pts, 155.0), 260.0)  # only the run it is in
+        self.assertIsNone(self.j._projected_end([[0.0, 0.0, 9.0, GB], [1.0, 5.0, 9.0, GB], [9.0, 4.0, 9.0, GB]], 10.0))
+        done = [[10.0 * i, 10.0 * i, 100.0, GB] for i in range(11)]
+        self.assertAlmostEqual(self.j._projected_end(done, 110.0), 110.0)
+        self.assertIsNone(self.j._projected_end(done, 500.0))
+        same = [[5.0, 1.0, 9.0, GB], [5.0, 2.0, 9.0, GB]]
+        self.assertIsNone(self.j._projected_end(same, 6.0))
+
+    def test_a_job_whose_progress_file_is_gone_loses_its_old_end(self):
+        self.j._read_progress = lambda token: None
+        q = {"token": "t" * 32, "progress": [[10.0 * i, 10.0 * i, 100.0, GB] for i in range(5)], "projected_end": 100.0}
+        self.j.Loop.track_progress(None, q, 500.0, None)
+        self.assertIsNone(q["projected_end"])
+
     def test_projected_end_is_unknown_for_a_job_silent_since_a_burst(self):
         pts = [[0.0, 375.0, 2500.0, GB], [15.0, 2095.0, 2500.0, GB]]
         self.assertIsNotNone(self.j._projected_end(pts, 20.0))
