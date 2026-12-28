@@ -112,8 +112,10 @@ job release host2 <hold-id>
 
 The runner sets `JOB_PROGRESS` to a file path for every job. A job that appends lines `done total` there (for
 example `120 6264`) gets a projected end time on an admission host: the loop notes the time of each new line
-and projects from the rate over the last 20 lines; `job ls` and `job room` show it. A job without progress has
-no projected end. A new `total` starts a new series. The loop also records the RAM size basis at each progress
+and projects from the rate over the last 20 lines; `job ls` and `job room` show it. Units skipped at the start
+(done by an earlier run) do not set the rate. The time since the last line counts: the end moves on when the next
+line is late, and is dropped once the job has been silent for 3 times its longest recent step. A job without
+progress has no projected end. A new `total` starts a new series. The loop also records the RAM size basis at each progress
 line: once there are 3 lines covering at least 5% of `total`, if RAM grows with `done` and the trend reaches the
 job's RAM limit before `total`, the owner gets ALERT early, before the kernel would stop it.
 Projections are shown by `job ls`, `job room` and `job history`. Deployments may use them (for example, to warn

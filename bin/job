@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -2332,6 +2332,8 @@ RECORD_FIELDS = ("token", "task", "session", "host", "pueue_id", "grp", "submitt
 HOLD_FIELDS = ("id", "name", "card", "size", "start", "ended", "how", "ram")
 PROGRESS_KEEP = 200     # progress points kept per job
 PROGRESS_FIT = 20       # the projected end comes from the rate over the last this many points
+PROGRESS_BURST = 5      # a first step this many times faster than the rest was skipped work, not its rate
+PROGRESS_SILENT = 3     # no projected end once silent for this many times its longest recent step
 LIKE_MIN_SAMPLES = 3  # a --like source must have been measured at least this many times while it ran
 
 
@@ -2653,16 +2655,30 @@ def _slope(xs, ys):
     return None if sxx <= 0 else sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
 
 
-def _projected_end(points):
-    """When a job will reach its total at its recent rate: points are [t, done, total, ram]."""
+def _projected_end(points, now=None):
+    """When a job will reach its total at its recent rate, or None when that is not known: points are
+    [t, done, total, ram]. Units it skipped at its start (done by an earlier run) do not set the rate. The time since
+    its last point counts: the end is never before now, and a job silent for much longer than between its recent
+    points has no known rate."""
     recent = points[-PROGRESS_FIT:]
     if len(recent) < 2:
         return None
+
+    def pace(a, b):
+        return (b[1] - a[1]) / max(b[0] - a[0], 1e-9)
+    while len(recent) > 2 and pace(recent[0], recent[1]) > PROGRESS_BURST * pace(recent[1], recent[-1]) > 0:
+        recent = recent[1:]
     rate = _slope([p[0] for p in recent], [p[1] for p in recent])
     if not rate or rate <= 0:
         return None
     t, done, total = recent[-1][0], recent[-1][1], recent[-1][2]
-    return t + (total - done) / rate
+    end = t + (total - done) / rate
+    if now is None or done >= total:
+        return end
+    if now - t > PROGRESS_SILENT * max(b[0] - a[0] for a, b in zip(recent, recent[1:])):
+        return None
+    step = min(max(recent[-1][1] - recent[-2][1], 0), total - done)
+    return max(end, now + (total - done - step) / rate)  # overdue: its next units land now at the earliest
 
 
 def _ram_at_total(points):
@@ -3778,12 +3794,13 @@ class Loop:
             return
         pts = q.setdefault("progress", [])
         if pts and pts[-1][1] == got[0] and pts[-1][2] == got[1]:
+            q["projected_end"] = _projected_end(pts, now)
             return
         if pts and got[1] != pts[-1][2]:
             del pts[:]  # a new total starts a new series
         pts.append([now, got[0], got[1], (u or {}).get("ram", 0)])
         del pts[:-PROGRESS_KEEP]
-        q["projected_end"] = _projected_end(pts)
+        q["projected_end"] = _projected_end(pts, now)
         limit = q.get("memory_max")
         ram = _ram_at_total(pts)
         if limit and ram is not None and ram > limit:

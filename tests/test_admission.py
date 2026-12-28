@@ -363,6 +363,23 @@ class ClientTests(unittest.TestCase):
         self.j.HOSTS["h1"] = None  # h1 is this machine
         self.assertEqual(self.j._placement_hosts(), ["h1", "h2"])
 
+    def test_projected_end_leaves_out_units_skipped_at_the_start(self):
+        # 1720 units an earlier run had done, skipped in 15 s, then one unit every 100 s
+        pts = [[0.0, 375.0, 2500.0, GB], [15.0, 2095.0, 2500.0, GB]]
+        pts += [[15.0 + 100 * i, 2095.0 + i, 2500.0, GB] for i in range(1, 4)]
+        self.assertAlmostEqual(self.j._projected_end(pts, 320.0), 315.0 + 402 * 100)
+
+    def test_projected_end_is_unknown_for_a_job_silent_since_a_burst(self):
+        pts = [[0.0, 375.0, 2500.0, GB], [15.0, 2095.0, 2500.0, GB]]
+        self.assertIsNotNone(self.j._projected_end(pts, 20.0))
+        self.assertIsNone(self.j._projected_end(pts, 2000.0))
+
+    def test_projected_end_of_an_overdue_job_is_not_in_the_past(self):
+        pts = [[10.0 * i, 10.0 * i, 100.0, GB] for i in range(10)]  # 90 of 100 at 90 s: due at 100 s
+        self.assertAlmostEqual(self.j._projected_end(pts, 95.0), 100.0)
+        self.assertAlmostEqual(self.j._projected_end(pts, 110.0), 110.0)
+        self.assertIsNone(self.j._projected_end(pts, 121.0))
+
     def test_room_from_a_host_that_predates_admission(self):
         def call(host, op, req, timeout=120):
             raise self.j.JobError("no reply from job on the host (exit 2): usage: job [-h] ... invalid choice: 'room'")
@@ -2043,6 +2060,11 @@ class LoopTests(Base):
             self.assertIsNotNone(j["projected_end"])
             self.assertEqual(j["progress"][1], 100)
             self.assertIn("of 100, ends about", self.job("ls", "local", **self.env()).stdout)
+            # silent from here on: the loop drops the end it can no longer know
+            def unknown():
+                with open(os.path.join(self.state, "room.json")) as f:
+                    return json.load(f)["jobs"][0]["projected_end"] is None
+            self.assertTrue(self.cycles(loop, unknown, n=80), "a silent job kept its projected end")
         finally:
             self.job("kill", "local", str(tid))
 
