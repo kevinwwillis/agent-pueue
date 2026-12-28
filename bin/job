@@ -2332,7 +2332,7 @@ RECORD_FIELDS = ("token", "task", "session", "host", "pueue_id", "grp", "submitt
 HOLD_FIELDS = ("id", "name", "card", "size", "start", "ended", "how", "ram")
 PROGRESS_KEEP = 200     # progress points kept per job
 PROGRESS_FIT = 20       # the projected end comes from the rate over the last this many points
-PROGRESS_BURST = 20     # a step this many times faster than the usual pace was skipped work, not its rate
+PROGRESS_SKIP = 20      # a step this many times the usual one, in units and in pace, was skipped work
 PROGRESS_SILENT = 3     # no projected end once silent for this many times its longest recent step
 LIKE_MIN_SAMPLES = 3  # a --like source must have been measured at least this many times while it ran
 
@@ -2657,10 +2657,10 @@ def _slope(xs, ys):
 
 def _projected_end(points, now=None):
     """When a job will reach its total at its recent rate, or None when that is not known: points are
-    [t, done, total, ram]. Its usual pace is the one it spent most of its time at; a step far faster than that was
-    skipped work (done by an earlier run) and does not set the rate. A drop in done starts the series again. With now,
-    the time since its last point counts: the end is never before now, and a job silent for much longer than between
-    its recent points has no known rate."""
+    [t, done, total, ram]. A step of far more units than its usual step, at a far faster pace than those, was skipped
+    work (done by an earlier run) and does not set the rate. A drop in done starts the series again. With now, the
+    time since its last point counts: the end is never before now, and a job silent for much longer than between its
+    recent points has no known rate."""
     recent = points[-PROGRESS_FIT:]
     for i in range(len(recent) - 1, 0, -1):
         if recent[i][1] < recent[i - 1][1]:
@@ -2669,13 +2669,11 @@ def _projected_end(points, now=None):
     steps = [(b[0] - a[0], b[1] - a[1]) for a, b in zip(recent, recent[1:]) if b[0] > a[0]]  # (seconds, units)
     if not steps:
         return None
-    half, usual = sum(dt for dt, _ in steps) / 2, 0.0
-    for dt, n in sorted(steps, key=lambda x: x[1] / x[0]):
-        usual, half = n / dt, half - dt
-        if half <= 0:
-            break
-    steps = [(dt, n) for dt, n in steps if n / dt <= PROGRESS_BURST * usual]
-    rate = sum(n for _, n in steps) / sum(dt for dt, _ in steps) if steps else 0
+    big = PROGRESS_SKIP * sorted(n for _, n in steps)[(len(steps) - 1) // 2]
+    usual = [x for x in steps if x[1] <= big]
+    pace = sum(n for _, n in usual) / sum(dt for dt, _ in usual)
+    steps = [(dt, n) for dt, n in steps if n <= big or n / dt <= PROGRESS_SKIP * pace]
+    rate = sum(n for _, n in steps) / sum(dt for dt, _ in steps)
     if rate <= 0:
         return None
     t, left = recent[-1][0], max(0.0, recent[-1][2] - recent[-1][1])

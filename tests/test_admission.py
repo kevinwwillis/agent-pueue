@@ -387,6 +387,20 @@ class ClientTests(unittest.TestCase):
             pts.append([t, float(i), 20.0, GB])
         self.assertAlmostEqual(self.j._projected_end(pts, t), t + 10 * 55)
 
+    def test_projected_end_keeps_ordinary_steps_after_a_pause_or_a_slow_start(self):
+        for gaps in ([10] * 5 + [600] + [10] * 5, [1000] + [10] * 10, [200] + [5] * 18, [100] * 10 + [4] * 9,
+                     [10] * 8 + [300] * 2, [10, 300] * 5):
+            pts, t = [[0.0, 0.0, 100.0, GB]], 0.0
+            for i, gap in enumerate(gaps, 1):
+                t += gap
+                pts.append([t, float(i), 100.0, GB])
+            mean = sum(gaps) / len(gaps)
+            self.assertAlmostEqual(self.j._projected_end(pts, t), t + (100 - len(gaps)) * mean, places=3, msg=gaps)
+
+    def test_projected_end_right_after_a_skip_uses_the_first_real_unit(self):
+        pts = [[0.0, 0.0, 2500.0, GB], [30.0, 2000.0, 2500.0, GB], [50.0, 2001.0, 2500.0, GB]]
+        self.assertAlmostEqual(self.j._projected_end(pts, 55.0), 50.0 + 499 * 20)
+
     def test_projected_end_after_a_restart_or_at_the_total(self):
         pts = [[10.0 * i, 10.0 * i, 100.0, GB] for i in range(6)]
         pts += [[60.0 + 10 * i, 5.0 * i, 100.0, GB] for i in range(10)]
