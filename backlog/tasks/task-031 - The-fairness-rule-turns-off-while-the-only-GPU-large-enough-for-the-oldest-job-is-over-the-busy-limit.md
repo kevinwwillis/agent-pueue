@@ -3,9 +3,10 @@ id: TASK-031
 title: >-
   The fairness rule turns off while the only GPU large enough for the oldest job
   is over the busy limit
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2027-01-01T08:13:30Z'
+updated_date: '2027-01-01T08:20:06Z'
 labels: []
 dependencies: []
 priority: medium
@@ -24,3 +25,9 @@ Seen 2027-01-01 3:13 AM ET on a live host: the oldest held job had waited 24 h a
 - [ ] #2 How long room may be kept idle for a job waiting on a GPU is decided and documented
 - [ ] #3 The start estimate ignores GPUs when enough already fit
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Second report 2027-01-01 3:16 AM ET: a small job held behind the oldest for RAM while that job's GPU was busy until the next afternoon. Design: while the GPUs the oldest lacks are not due within fairness_gpu_ahead_min (120; p90 run time on two hosts 101 and 175 min) or not known, only the GPUs are kept; the next oldest keeps its own room. A card an admitted job is on no longer turns the rule off.
+<!-- SECTION:NOTES:END -->

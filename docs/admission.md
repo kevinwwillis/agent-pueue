@@ -147,6 +147,7 @@ standard-library Python 3.8. An example for a 32-thread host with 256 GB RAM (il
   "sample_interval_s": 15,
   "pilot_sample_interval_s": 1,
   "fairness_wait_min": 30,
+  "fairness_gpu_ahead_min": 120,
   "fairness_small_fraction": 0.1,
   "oversize_after_min": 30,
   "oversize_fraction": 0.5,
@@ -476,6 +477,13 @@ room is not short of RAM, and younger jobs may take RAM it would otherwise get a
 all the RAM room when released). A held job does not block others when it is held for a reason other than room (its
 group is full or paused), or when it would be short even with every admitted job on the host ended, because outside
 use and holds alone leave too little.
+
+While the GPUs the oldest job is short on are not expected within `fairness_gpu_ahead_min` (from the projected ends of
+the running jobs on them), or no time is known, only those GPUs are kept for it: RAM, CPU or a disk kept for hours
+before its GPU frees would stand idle and not start it sooner. The next oldest job then gets its own room kept in the
+same way, up to the first one that has all it lacks kept. The lead time is for jobs already let in to end: a job that
+outlives it can delay the oldest one. A GPU that an admitted job holds memory on counts as free of load once that job
+ends, so a busy card does not turn the rule off.
 
 ### Resizing a job
 

@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -1422,6 +1422,7 @@ ADMISSION_DEFAULTS = {
     "pilot_sample_interval_s": 1,
     "warmup_s": None,                  # default: the longer of the two windows
     "fairness_wait_min": 30,
+    "fairness_gpu_ahead_min": 120,     # RAM, CPU and disk are kept for the oldest only if its GPUs free within this
     "fairness_small_fraction": 0.1,    # a younger job taking under this share of what the oldest lacks may start
     "oversize_after_min": 30,          # a running job whose RAM peak stays under oversize_fraction of its size
     "oversize_fraction": 0.5,          # this long gets one ALERT saying so, with the command to shrink it
@@ -1496,6 +1497,7 @@ def _admission_settings(path=None, nthreads=None):
               "undersize_stall_pct"):
         _num(s[k], k, hi=100.0)
     for k in ("outside_window_s", "cpu_window_s", "sample_interval_s", "pilot_sample_interval_s", "fairness_wait_min",
+              "fairness_gpu_ahead_min",
               "oversize_after_min"):
         _num(s[k], k, lo=1, whole=True)
     _num(s["oversize_fraction"], "oversize_fraction", lo=0.01, hi=1.0)
@@ -2818,19 +2820,47 @@ def _fair_pass(settings, fair, q, got):
     return ok, {r: need.get(r, 0) for r in hit}
 
 
-def _fair_fit(settings, room, fair, q, got):
-    """_fair_pass for a job that fits, tried again on the other GPUs when the ones it was matched to are kept for the
-    oldest job: a job that can start on a free card does not wait for a kept one. Returns (passes, the resources it
-    takes from the oldest job, its assignment)."""
-    passes, taken = _fair_pass(settings, fair, q, got)
-    if not passes and any("gpu:" + u in fair["lack"] for u in got["gpus"]):
-        others = {u: g for u, g in room["gpus"].items() if "gpu:" + u not in fair["lack"]}
+def _fair_fit(settings, room, fairs, q, got):
+    """_fair_pass against every job room is kept for, for a job that fits; tried again on the other GPUs when the ones
+    it was matched to are kept: a job that can start on a free card does not wait for a kept one. Returns (the first
+    of fairs that holds it back, or None; what it takes, per entry of fairs; its assignment)."""
+    def check(assigned):
+        results = [_fair_pass(settings, fair, q, assigned) for fair in fairs]
+        return next((f for f, (ok, _) in zip(fairs, results) if not ok), None), [t for _, t in results], assigned
+    first = check(got)
+    kept = {r for fair in fairs for r in fair["lack"]}
+    if first[0] is not None and any("gpu:" + u in kept for u in got["gpus"]):
+        others = {u: g for u, g in room["gpus"].items() if "gpu:" + u not in kept}
         ok, other = fits(settings, dict(room, gpus=others), q, q.get("data_disk"))
         if ok:
-            ok, other_taken = _fair_pass(settings, fair, q, other)
-            if ok:
-                return True, other_taken, other
-    return passes, taken, got
+            second = check(other)
+            if second[0] is None:
+                return second
+    return first
+
+
+def _gpu_wait(settings, room, q, lack, running):
+    """When the GPUs a held job is short of should free: None if enough cards fit it now, else start_estimate()'s
+    answer for the GPUs alone. A card that is busy while a running job holds memory on it waits for that job."""
+    n = q["size"].get("gpus") or 0
+    usable = _usable_gpus(settings, room, q) if n else {}
+    own = _lack(settings, room, q)  # lack may hold only what it shares with the job it waits behind
+    fitting = len([u for u in usable if "gpu:" + u not in lack and "gpu:" + u not in own])
+    if fitting >= n:
+        return None
+    ours = {r for _, frees, _ in running for r, b in frees.items() if b}
+    short = {}
+    for u, g in usable.items():
+        r = "gpu:" + u
+        if r in lack:
+            short[r] = max(_gpu_need(settings, q) - g["room"], 1) if r in ours else lack[r]
+    return start_estimate(short, running, n, fitting)
+
+
+def _gpu_reason(settings, room, q):
+    """Why a held job does not fit, looking at its GPUs alone."""
+    free = {"room": math.inf, "placed_room": math.inf}
+    return fits(settings, dict(room, ram=free, cpu=dict(room["cpu"], **free)), q)[1]
 
 
 def _submit_reason(settings, adm, job, st=None):
@@ -2860,10 +2890,10 @@ def _submit_reason(settings, adm, job, st=None):
     ok, got = _simulate_fit(settings, adm, job, room)
     if not ok:
         return got, _ram_hint(job, _lack(settings, room, job) if room else None)
-    fair = snap.get("fairness")
-    if isinstance(fair, dict) and isinstance(fair.get("lack"), dict) and isinstance(fair.get("taken"), dict):
-        passes, _, _ = _fair_fit(settings, room, fair, job, got)
-        if not passes:
+    fairs = snap.get("fairness")
+    if isinstance(fairs, list):  # a job before 0.9.7 wrote one dict; its loop replaces it within a cycle
+        fair, _, _ = _fair_fit(settings, room, fairs, job, got)
+        if fair is not None:
             return "waiting behind an older job, %s (token %s), that needs: %s" % (
                 _shown_task(fair.get("task")), fair.get("token"), fair.get("reason")), None
     return "it fits the room now; the admission loop starts it in its next cycle", None
@@ -3487,7 +3517,7 @@ class Loop:
         self.hold_present = {}  # hold id -> whether the unit or cgroup it names exists, from the last sample
         self.alerts_cleaned = 0.0
         self.scopes_now = {}
-        self.fair = None  # the oldest held job the fairness rule protects, for the snapshot
+        self.fair = []  # the held jobs the fairness rule keeps room for, for the snapshot
         self.m.cpu(self.clock())  # so the first cycle has CPU and disk readings
         self.m.disks(self.clock(), set(self.disk_names.values()))
         con = self.adm.db()
@@ -3646,6 +3676,9 @@ class Loop:
                     self.room = compute_room(self.s, self.samples, [self._counted(q, now) for q in inflight], hl,
                                              now)
                     self.room_empty = compute_room(self.s, self.samples, [], hl, now)  # as if no admitted job ran
+                    for u, g in self.room["gpus"].items():
+                        if g["jobs"]:  # its load is taken as theirs, so it ends with them
+                            self.room_empty["gpus"][u]["util"] = 0.0
                     self.throttled = False
                     self.auto_grow(con, now, inflight, tasks, use)
                 else:  # too little history to know the outside use over the windows: release nothing yet
@@ -4317,7 +4350,7 @@ class Loop:
                 if q.get("state") != "ended":
                     self.adm.overlay(q)
             self.sweep_resizes()
-            self.fair = None
+            self.fair = []
             room = json.loads(json.dumps(self.room)) if self.room is not None else None
             self.update_holds(now, room, {h["id"] for h in counted_holds})
             if room is not None:
@@ -4390,8 +4423,10 @@ class Loop:
         for t in st.get("tasks", {}).values():
             if _task_status(t) in ("Running", "Queued"):  # an enqueued job takes a slot as soon as one is free
                 running[t.get("group")] = running.get(t.get("group"), 0) + 1
-        blocked = blocker = None  # {resource: what the waiting oldest job lacks of it}, and that job
-        taken = {}  # what younger jobs released past it, and still in flight, take of each of those resources
+        # the jobs room is kept for: the oldest waiting one, and, while only its GPUs are kept, the next ones up to the
+        # first that has all it lacks kept. lack: {resource: what it lacks of it}; taken: what younger jobs released
+        # past it, and still in flight, take of each of those resources
+        fairs, blockers, closed = [], [], False
         inflight = {q["token"] for q in queue if q.get("state") == "released"}
         ending = [self._frees(q, now) for q in queue if q.get("state") == "released"]  # for start estimates
         for q in queue:
@@ -4413,23 +4448,25 @@ class Loop:
                 self.adm.save(q)
                 continue
             ok, got = fits(self.s, room, q, q.get("data_disk"))
+            own = not ok  # held by the room itself, not behind another job
             lack = None  # what it lacks; for a job waiting behind the oldest, of the resources they share
-            if ok and blocked is not None:
+            if ok and fairs:
                 # A job that takes under a small share of what the oldest lacks barely delays it, and may start. The
                 # share is a budget kept with the oldest job over cycles: the jobs let past it that still run, together,
                 # take less than the share of the smaller of what it lacked when it was first blocked and what it
                 # lacks now, so a stream of small jobs cannot hold it back for long.
-                passes, passed, got = _fair_fit(self.s, room, {"lack": blocked, "taken": taken}, q, got)
-                if passes and passed:
-                    for r, n in passed.items():
-                        taken[r] = taken.get(r, 0) + n
-                    blocker.setdefault("fair_passed", {})[q["token"]] = passed
-                    self.adm.save(blocker)
-                elif not passes:
-                    lack = {r: blocked[r] + n for r, n in passed.items()}
+                fair, passed, got = _fair_fit(self.s, room, fairs, q, got)
+                if fair is None:
+                    for f, blocker, took in zip(fairs, blockers, passed):
+                        if took:
+                            for r, n in took.items():
+                                f["taken"][r] = f["taken"].get(r, 0) + n
+                            blocker.setdefault("fair_passed", {})[q["token"]] = took
+                            self.adm.save(blocker)
+                else:
+                    lack = {r: fair["lack"][r] + n for r, n in passed[fairs.index(fair)].items()}
                     ok, got = False, "waiting behind an older job, %s (token %s), that needs: %s" % (
-                        _shown_task(blocker["task"]), blocker["token"],
-                        blocker.get("reason_core") or blocker.get("reason"))
+                        _shown_task(fair["task"]), fair["token"], fair["reason"])
                     q["hint"] = None  # the older job's own reason carries any hint once, not this one
             if not ok:
                 if lack is None:
@@ -4441,19 +4478,33 @@ class Loop:
                     got += "; " + self._estimate_text(q, room, lack, ending, now)
                 q["reason"] = got
                 self.adm.save(q)
-                if (blocked is None and now - q["submitted"] >= 60 * self.s["fairness_wait_min"]
+                if (own and not closed and now - q["submitted"] >= 60 * self.s["fairness_wait_min"]
                         and fits(self.s, self.room_empty, q, q.get("data_disk"))[0]):
                     # it would fit once admitted jobs end, so younger jobs must not take that room
-                    blocked, blocker = self._short_of(room, q), q
+                    short, why = self._short_of(room, q), q["reason_core"]
+                    if self._gpu_is_far(room, q, short, ending, now):
+                        # room kept now would only stand idle until then
+                        short = {r: n for r, n in short.items() if r.startswith("gpu:")}
+                        why = _gpu_reason(self.s, room, q)
+                        if all(any(r in f["lack"] for f in fairs) for r in short):
+                            continue  # those cards are kept already
+                    else:
+                        closed = True
                     if q.get("fair_base") is None:
-                        q["fair_base"], q["fair_base_at"] = dict(blocked), time.time()
+                        q["fair_base"], q["fair_base_at"] = {}, time.time()
                     base = q["fair_base"]
-                    for r in blocked:
-                        blocked[r] = min(blocked[r], base.get(r, blocked[r]))
+                    for r in short:
+                        if short[r] > 0:  # 0: a busy GPU or disk, which says nothing of what it lacks later
+                            base[r] = base.get(r) or short[r]
+                            short[r] = min(short[r], base[r])
                     q["fair_passed"] = {tok: n for tok, n in (q.get("fair_passed") or {}).items() if tok in inflight}
+                    taken = {}  # by younger jobs let past it
                     for n in q["fair_passed"].values():
                         for r, v in n.items():
                             taken[r] = taken.get(r, 0) + v
+                    fairs.append({"token": q["token"], "task": q["task"], "reason": why, "lack": short,
+                                  "taken": taken})
+                    blockers.append(q)
                     self.adm.save(q)
                 continue
             if self.enqueue(con, now, q, t, got):
@@ -4461,9 +4512,14 @@ class Loop:
                 running[q["group"]] = running.get(q["group"], 0) + 1
                 ending.append(self._frees(q, now))
         # for the first held line of a job submitted before the next cycle (_submit_reason)
-        self.fair = None if blocker is None else {
-            "token": blocker["token"], "task": blocker["task"], "reason": blocker.get("reason_core"),
-            "lack": blocked, "taken": taken}
+        self.fair = fairs
+
+    def _gpu_is_far(self, room, q, lack, running, now):
+        """Whether the GPUs a held job is short of are not expected within fairness_gpu_ahead_min, or not known to be:
+        until then RAM, CPU or a disk kept for it would stand idle and not start it sooner."""
+        wait = _gpu_wait(self.s, room, q, lack, running)
+        return wait is not None and (wait[0] is None
+                                     or wait[0][0] - now > 60 * self.s["fairness_gpu_ahead_min"])
 
     def _frees(self, q, now):
         """What a running job frees when it ends, and when that should be: (projected end, {resource: amount},
@@ -4474,11 +4530,17 @@ class Loop:
         return q.get("projected_end"), frees, q["task"]
 
     def _estimate_text(self, q, room, lack, ending, now):
-        fitting = (len([u for u in _usable_gpus(self.s, room, q) if "gpu:" + u not in lack])
-                   if q["size"].get("gpus") else 0)
-        got, why = start_estimate(lack, ending, q["size"].get("gpus") or 0, fitting)
+        got, why = None, None  # the later of when its GPUs and when the rest should free
+        if q["size"].get("gpus"):
+            wait = _gpu_wait(self.s, room, q, lack, ending)
+            lack = {r: n for r, n in lack.items() if not r.startswith("gpu:")}
+            if wait is not None:
+                got, why = wait
+        if lack and why is None:
+            rest, why = start_estimate(lack, ending)
+            got = rest and max(got or rest, rest)
         if got is None:
-            return "start estimate: " + why
+            return "start estimate: " + (why or "none known")
         q["start_estimate"] = got[0]
         at = dt.datetime.fromtimestamp(got[0]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
         if got[0] <= now:

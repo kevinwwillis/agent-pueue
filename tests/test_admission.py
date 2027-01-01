@@ -811,14 +811,33 @@ class ResizeRules(unittest.TestCase):
                 r["gpus"] = dict(r["gpus"], big=dict(r["gpus"]["big"], room=7.5 * GB))  # a pilot takes the most room
             ok, got = self.j.fits(self.s, r, q)
             self.assertEqual(got["gpus"], ["big"])
-            passes, taken, got = self.j._fair_fit(self.s, r, fair, q, got)
-            self.assertEqual((passes, taken, got["gpus"]), (True, {}, ["small"]))
+            behind, taken, got = self.j._fair_fit(self.s, r, [fair], q, got)
+            self.assertEqual((behind, taken, got["gpus"]), (None, [{}], ["small"]))
         two = held(gpus=2, gpu_mem=4 * GB)  # it cannot do without the kept card
-        passes, taken, got = self.j._fair_fit(self.s, room, fair, two, self.j.fits(self.s, room, two)[1])
-        self.assertEqual((passes, taken), (False, {"gpu:big": 4 * GB}))
+        behind, taken, got = self.j._fair_fit(self.s, room, [fair], two, self.j.fits(self.s, room, two)[1])
+        self.assertEqual((behind, taken), (fair, [{"gpu:big": 4 * GB}]))
         q = held(gpus=1, gpu_mem=4 * GB)  # short of RAM too: another card does not help
-        fair = {"lack": {"gpu:big": 5 * GB, "ram": GB}, "taken": {}}
-        self.assertFalse(self.j._fair_fit(self.s, room, fair, q, self.j.fits(self.s, room, q)[1])[0])
+        ram = {"lack": {"ram": GB}, "taken": {}}
+        self.assertIs(self.j._fair_fit(self.s, room, [fair, ram], q, self.j.fits(self.s, room, q)[1])[0], fair)
+
+    def test_when_the_gpus_a_job_waits_for_should_free(self):
+        room = self.gpu_room(small=card(0, total=8 * GB), b=card(20 * GB, index=1), c=card(0, util=100, index=2))
+        room["gpus"]["c"]["room"] = 12 * GB
+        running = [(300.0, {"gpu:b": 20 * GB}, "T-b"), (200.0, {"gpu:c": 4 * GB}, "T-c")]
+        wait = lambda q, run: self.j._gpu_wait(self.s, room, q, self.j._lack(self.s, room, q), run)
+        one, two = held(gpus=1, gpu_mem=10 * GB), held(gpus=2, gpu_mem=10 * GB)
+        self.assertEqual(wait(one, running), ((200.0, "T-c"), None))  # busy, and a running job holds memory there
+        self.assertEqual(wait(two, running), ((300.0, "T-b"), None))
+        self.assertIsNone(wait(one, [(None, {"gpu:b": 20 * GB}, "T-b")])[0])  # no projected end
+        self.assertIsNone(wait(held(gpus=1, gpu_mem=2 * GB), running))  # the small card fits it now
+        self.assertIsNone(wait(held(), running))
+
+    def test_a_job_whose_gpu_fits_gets_an_estimate_for_its_ram(self):
+        room = self.gpu_room(small=card(0, total=8 * GB), big=card(20 * GB, util=100, index=1))
+        q = held(gpus=1, gpu_mem=4 * GB, ram=80 * GB)
+        text = self.j.Loop._estimate_text(types.SimpleNamespace(s=self.s), q, room, self.j._lack(self.s, room, q),
+                                          [(900.0, {"ram": 200 * GB}, "T-a")], 100.0)
+        self.assertEqual(q["start_estimate"], 900.0, text)
 
     def test_a_gpu_too_small_for_a_job_does_not_count_in_its_estimate(self):
         room = self.gpu_room(small=card(0, total=8 * GB), b=card(20 * GB, index=1), c=card(20 * GB, index=2))
@@ -3002,6 +3021,74 @@ class LoopTests(Base):
             self.job("kill", "local", str(first["data"]["id"]))
             for r in (big, on_large):
                 self.drop(r["data"]["id"])
+
+    # -- TASK-031: RAM and CPU are kept for the oldest only when its GPU is near --------------------------------
+
+    def gpu_wait_queue(self, ahead, util=0):
+        """A running job on the only GPU, which ends ahead seconds from now (None: not known); an older job waiting for
+        that GPU and for RAM; a younger one that needs RAM alone. Returns (loop, older, younger)."""
+        now = [time.time()]
+        self.host.set(avail=12 * GB, cards=[{"index": 0, "uuid": CARD, "name": "L", "total": 12 * GB,
+                                             "free": 12 * GB, "util": 0}])
+        loop = self.loop(clock=lambda: now[0])
+        first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB, gpus=1, gpu_mem=9 * GB)  # leaves 5 GB of RAM
+        self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
+        self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
+        big = self.submit_sized("echo big", cpus=1, ram=4 * GB, gpus=1, gpu_mem=9 * GB)
+        self.addCleanup(lambda: self.drop(big["data"]["id"]))
+        now[0] += 120  # past the one-minute fairness wait
+        self.host.set(cards=[{"index": 0, "uuid": CARD, "name": "L", "total": 12 * GB, "free": 12 * GB, "util": util}])
+        frees = loop._frees
+        loop._frees = lambda q, t: (None if ahead is None else now[0] + ahead,) + frees(q, t)[1:]
+        loop.cycle()
+        loop.samples = loop.samples[-1:]
+        younger = self.submit_sized("sleep 1", cpus=1, ram=2 * GB)
+        self.addCleanup(lambda: self.drop(younger["data"]["id"]))
+        return loop, big, younger
+
+    def fairness(self):
+        with open(os.path.join(self.state, "room.json")) as f:
+            return json.load(f)["fairness"]
+
+    def test_ram_is_not_kept_while_the_gpu_is_far_or_unknown(self):
+        for ahead in (5 * 3600, None):
+            with self.subTest(ahead=ahead):
+                loop, big, younger = self.gpu_wait_queue(ahead)
+                self.assertTrue(self.cycles(loop, lambda: self.status(younger["data"]["id"]) == "Done"))
+                self.assertEqual(self.status(big["data"]["id"]), "Stashed")
+                kept, = self.fairness()
+                self.assertEqual(list(kept["lack"]), ["gpu:" + CARD])
+                self.assertIn("needs 1 GPU(s)", kept["reason"])
+                self.doCleanups()
+                time.sleep(0.5)
+
+    def test_ram_is_kept_once_the_gpu_is_near(self):
+        for util in (0, 100):  # a card its own job keeps busy changes nothing
+            with self.subTest(util=util):
+                loop, big, younger = self.gpu_wait_queue(3600, util)
+                for _ in range(4):
+                    self.host.tick()
+                    loop.cycle()
+                self.assertEqual(self.status(younger["data"]["id"]), "Stashed")
+                kept, = self.fairness()
+                self.assertEqual(set(kept["lack"]), {"ram", "gpu:" + CARD})
+                self.doCleanups()
+                time.sleep(0.5)
+
+    def test_the_next_job_in_line_keeps_ram_while_the_first_keeps_only_a_gpu(self):
+        loop, big, younger = self.gpu_wait_queue(5 * 3600)
+        self.drop(younger["data"]["id"])
+        clock = loop.clock
+        second = self.submit_sized("echo second", cpus=1, ram=5 * GB)  # 7.5 GB with its limit: short of RAM
+        self.addCleanup(lambda: self.drop(second["data"]["id"]))
+        loop.clock = lambda: clock() + 240
+        third = self.submit_sized("echo third", cpus=1, ram=2 * GB)
+        self.addCleanup(lambda: self.drop(third["data"]["id"]))
+        for _ in range(4):
+            self.host.tick()
+            loop.cycle()
+        self.assertEqual(self.status(third["data"]["id"]), "Stashed")
+        self.assertEqual([list(f["lack"]) for f in self.fairness()], [["gpu:" + CARD], ["ram"]])
 
     # -- review 1 of TASK-007.01-04 ------------------------------------------------------------------------------
 
