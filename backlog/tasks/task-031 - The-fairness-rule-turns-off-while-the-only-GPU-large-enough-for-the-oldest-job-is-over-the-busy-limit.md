@@ -3,10 +3,10 @@ id: TASK-031
 title: >-
   The fairness rule turns off while the only GPU large enough for the oldest job
   is over the busy limit
-status: In Progress
+status: Done
 assignee: []
 created_date: '2027-01-01T08:13:30Z'
-updated_date: '2027-01-01T08:20:06Z'
+updated_date: '2027-01-01T08:33:23Z'
 labels: []
 dependencies: []
 priority: medium
@@ -21,13 +21,15 @@ Seen 2027-01-01 3:13 AM ET on a live host: the oldest held job had waited 24 h a
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The rule does not switch on and off with the load of admitted jobs
-- [ ] #2 How long room may be kept idle for a job waiting on a GPU is decided and documented
-- [ ] #3 The start estimate ignores GPUs when enough already fit
+- [x] #1 The rule does not switch on and off with the load of admitted jobs
+- [x] #2 How long room may be kept idle for a job waiting on a GPU is decided and documented
+- [x] #3 The start estimate ignores GPUs when enough already fit
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Second report 2027-01-01 3:16 AM ET: a small job held behind the oldest for RAM while that job's GPU was busy until the next afternoon. Design: while the GPUs the oldest lacks are not due within fairness_gpu_ahead_min (120; p90 run time on two hosts 101 and 175 min) or not known, only the GPUs are kept; the next oldest keeps its own room. A card an admitted job is on no longer turns the rule off.
+
+Released in 0.9.7 (2027-01-01 3:33 AM ET). Blind reviews: round 1 fix first, round 2 merge. 397 tests and the remote tests pass. Live on a real host with the large card 100% busy: 0.9.6 kept nothing for the oldest job; 0.9.7 keeps only that card, gives its start estimate from the running job's projected end, and started a small job on the other card. RAM was not short at that moment, so the case of a job passing on RAM is shown by the loop tests, not live.
 <!-- SECTION:NOTES:END -->
