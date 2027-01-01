@@ -6,10 +6,10 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-28T19:12:13Z'
-updated_date: '2027-01-01T08:33:24Z'
+updated_date: '2027-01-01T08:39:10Z'
 labels: []
 dependencies: []
-priority: medium
+priority: high
 ordinal: 56000
 ---
 
@@ -28,4 +28,6 @@ Reported by the host owner 2026-12-28: a job using 11.58 GB of its own memory hi
 
 <!-- SECTION:NOTES:BEGIN -->
 2027-01-01 3:33 AM ET: a second form, seen live. A job far under its limit (2.3 of 10.3 GB, no memory.events, no swap use) was 97% stalled on memory: its workers waited (folio_wait_bit_common) to read back file pages that global reclaim had dropped, from a data disk 100% busy. io.pressure was the same 97%. Admission reads this as memory pressure over 5% and releases nothing, with 82 GB available. To decide: whether a stall that is disk wait on refaulted file pages should count as memory pressure for admission. The disk load is with the host owner.
+
+2027-01-01 3:39 AM ET: cause of the second form, from the host owner. A buffered hash sweep on another disk (about 175 MB/s) kept pushing clean file pages out of the cache. The stalled job's Python environment is on the saturated data disk, so reading its library pages back counted as memory stall. Direct reclaim was 0 and swap was idle. Jobs on the same disk whose environment is on another disk showed no memory pressure. Options for admission: leave out a job's stall when the host has no direct reclaim and the job's io stall matches its memory stall, or keep holding and say in the reason that it is disk wait. The host's out-of-memory guard reads the same pressure figure, so loosening this needs the host owner's agreement.
 <!-- SECTION:NOTES:END -->
