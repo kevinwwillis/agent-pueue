@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -2266,8 +2266,22 @@ def fits(settings, room, job, data_disk=None):
     return True, {"gpus": chosen, "ram_counted": ram_counted, "gpu_counted": gpu_counted}
 
 
+def _gpu_need(settings, q):
+    """The GPU memory a job needs free on a card: its size, or a pilot's minimum."""
+    return settings["pilot"]["gpu_min_gb"] * GB if q.get("pilot") else q["size"]["gpu_mem"]
+
+
+def _usable_gpus(settings, room, q):
+    """{uuid: card} of the cards a job could ever start on: its model, and large enough for it when empty."""
+    model = (q.get("constraints") or {}).get("gpu_model")
+    need = _gpu_need(settings, q)
+    return {u: g for u, g in room["gpus"].items() if (not model or model.lower() in g["name"].lower())
+            and g["total"] - settings["gpu_headroom_mb"] * MB >= need}
+
+
 def _lack(settings, room, q):
-    """{resource: how much a held job lacks of it in this room}: "ram", "cpu", "gpu:<uuid>", "disk:<name>"."""
+    """{resource: how much a held job lacks of it in this room}: "ram", "cpu", "gpu:<uuid>", "disk:<name>". A card
+    too small for the job even when empty is not one it lacks: no wait frees it, so nothing is kept there for it."""
     lack = {}
     size = q["size"]
     if q.get("pilot"):
@@ -2279,11 +2293,8 @@ def _lack(settings, room, q):
     if cpu > 1e-9:
         lack["cpu"] = cpu
     if size.get("gpus"):
-        model = (q.get("constraints") or {}).get("gpu_model")
-        need = settings["pilot"]["gpu_min_gb"] * GB if q.get("pilot") else size["gpu_mem"]
-        for u, g in room["gpus"].items():
-            if model and model.lower() not in g["name"].lower():
-                continue
+        need = _gpu_need(settings, q)
+        for u, g in _usable_gpus(settings, room, q).items():
             if g["util"] > settings["gpu_busy_max_pct"]:
                 lack["gpu:" + u] = 0.0
             elif g["room"] < need:
@@ -4448,9 +4459,8 @@ class Loop:
         return q.get("projected_end"), frees, q["task"]
 
     def _estimate_text(self, q, room, lack, ending, now):
-        model = (q.get("constraints") or {}).get("gpu_model")
-        matching = [u for u, g in room["gpus"].items() if not model or model.lower() in g["name"].lower()]
-        fitting = len([u for u in matching if "gpu:" + u not in lack])
+        fitting = (len([u for u in _usable_gpus(self.s, room, q) if "gpu:" + u not in lack])
+                   if q["size"].get("gpus") else 0)
         got, why = start_estimate(lack, ending, q["size"].get("gpus") or 0, fitting)
         if got is None:
             return "start estimate: " + why

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 from test_job import JOB, Base, own_tmpdir, remove_own_dir
@@ -782,6 +783,24 @@ class ResizeRules(unittest.TestCase):
         got, why = est({"gpu:a": 0.0, "gpu:b": GB}, gpu, 2, 0)
         self.assertIsNone(got)
         self.assertIn("1 of the GPUs it could use is busy", why)
+
+    def gpu_room(self, **cards):
+        return self.j.compute_room(self.s, [sample(100, gpus=cards)], [], [], 100)
+
+    def test_a_gpu_too_small_for_a_job_is_not_one_it_lacks(self):
+        room = self.gpu_room(small=card(0, total=8 * GB), big=card(20 * GB, index=1))
+        self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, gpu_mem=10 * GB))), {"gpu:big"})
+        self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, gpu_mem=5 * GB))), {"gpu:big"})  # small has room
+        room = self.gpu_room(small=card(6 * GB, total=8 * GB), big=card(20 * GB, index=1))
+        self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, gpu_mem=5 * GB))), {"gpu:small", "gpu:big"})
+
+    def test_a_gpu_too_small_for_a_job_does_not_count_in_its_estimate(self):
+        room = self.gpu_room(small=card(0, total=8 * GB), b=card(20 * GB, index=1), c=card(20 * GB, index=2))
+        q = held(gpus=2, gpu_mem=10 * GB)
+        ending = [(300.0, {"gpu:b": 20 * GB}, "T-b"), (500.0, {"gpu:c": 20 * GB}, "T-c")]
+        loop = types.SimpleNamespace(s=self.s)
+        text = self.j.Loop._estimate_text(loop, q, room, self.j._lack(self.s, room, q), ending, 100.0)
+        self.assertEqual(q["start_estimate"], 500.0, text)  # it needs both large cards
 
     def test_a_pilot_short_only_of_cpu_gets_a_cpu_estimate(self):
         r = self.j.compute_room(self.s, [sample(100, avail=40 * GB, busy=7.5)], [], [], 100)
@@ -2927,6 +2946,33 @@ class LoopTests(Base):
             for r in [first] + tiny:
                 self.job("kill", "local", str(r["data"]["id"]))
             self.d.pueue("remove", str(big["data"]["id"]))
+
+    # -- TASK-030: a card too small for the oldest job is not kept for it -----------------------------------------
+
+    def test_the_oldest_job_keeps_only_gpus_large_enough_for_it(self):
+        now = [time.time()]
+        small, large = CARD, CARD2
+        self.host.set(cards=[{"index": 0, "uuid": small, "name": "S", "total": 8 * GB, "free": 8 * GB},
+                             {"index": 1, "uuid": large, "name": "L", "total": 12 * GB, "free": 12 * GB}])
+        loop = self.loop(clock=lambda: now[0])
+        gpu = {"cpus": 1, "ram": 200 * MiB, "gpus": 1}
+        first = self.submit_sized("sleep 60", gpu_mem=9 * GB, **gpu)  # only the large card holds it
+        self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
+        big = self.submit_sized("echo big", gpu_mem=9 * GB, **gpu)
+        now[0] += 120  # past the one-minute fairness wait
+        on_large = self.submit_sized("echo large", gpu_mem=2 * GB, constraints={"gpu_model": "L"}, **gpu)
+        on_small = self.submit_sized("echo small", gpu_mem=4 * GB, constraints={"gpu_model": "S"}, **gpu)
+        try:
+            self.assertTrue(self.cycles(loop, lambda: self.status(on_small["data"]["id"]) == "Done"))
+            self.assertEqual(self.status(big["data"]["id"]), "Stashed")
+            self.assertEqual(self.status(on_large["data"]["id"]), "Stashed")  # the card it can use is still kept
+            with open(os.path.join(self.state, "room.json")) as f:
+                reasons = {h["token"]: h["reason"] for h in json.load(f)["held"]}
+            self.assertIn("waiting behind an older job", reasons[on_large["data"]["token"]])
+        finally:
+            self.job("kill", "local", str(first["data"]["id"]))
+            for r in (big, on_large):
+                self.drop(r["data"]["id"])
 
     # -- review 1 of TASK-007.01-04 ------------------------------------------------------------------------------
 

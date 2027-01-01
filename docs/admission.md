@@ -460,20 +460,21 @@ when the first job grows back. The record keeps the measured peaks, so the next 
 
 ### Fairness
 
-Release is oldest first. Once the oldest held job has waited `fairness_wait_min`, a younger job is released only
-if it takes nothing from a resource on which the oldest job is short, or takes little of it; a resource is one GPU
-card, or one host's RAM, CPU or disk. Little means: what the younger job is counted at on each such resource (RAM
-at its hard limit, CPU at its size, GPU memory at its size), added to what the younger jobs already let past the
-oldest and still in flight take there, stays under `fairness_small_fraction` of what the oldest lacks of it. What it
-lacks is the smaller of its shortfall now and its shortfall when it was first blocked, kept in its queue entry, so
-a stream of small jobs cannot set it back by more than that share; a held resize of the oldest job starts that
-measure again from its new size. A resource it is short of in a way no amount measures (a GPU busy over
-`gpu_busy_max_pct`, a busy disk) lacks 0, so no younger job takes from it, as before. A pilot lacks the RAM it is
-short of its floor (`pilot.ram_floor_gb`, or its size if larger), like any other job, so a younger job counted at
-under the small share of that may pass it; a pilot that has its floor of RAM room is not short of RAM, and younger
-jobs may take RAM it would otherwise get at its release (a pilot is counted at all the RAM room when released). A held job does not block others when it is held for a reason other than room (its group is
-full or paused), or when it would be short even with every admitted job on the host ended, because outside use
-and holds alone leave too little.
+Release is oldest first. Once the oldest held job has waited `fairness_wait_min`, a younger job is released only if it
+takes nothing from a resource on which the oldest job is short, or takes little of it; a resource is one GPU card, or
+one host's RAM, CPU or disk. A card too small for the oldest job even when empty is not one it is short on. Little
+means: what the younger job is counted at on each such resource (RAM at its hard limit, CPU at its size, GPU memory at
+its size), added to what the younger jobs already let past the oldest and still in flight take there, stays under
+`fairness_small_fraction` of what the oldest lacks of it. What it lacks is the smaller of its shortfall now and its
+shortfall when it was first blocked, kept in its queue entry, so a stream of small jobs cannot set it back by more
+than that share; a held resize of the oldest job starts that measure again from its new size. A resource it is short
+of in a way no amount measures (a GPU busy over `gpu_busy_max_pct`, a busy disk) lacks 0, so no younger job takes from
+it, as before. A pilot lacks the RAM it is short of its floor (`pilot.ram_floor_gb`, or its size if larger), like any
+other job, so a younger job counted at under the small share of that may pass it; a pilot that has its floor of RAM
+room is not short of RAM, and younger jobs may take RAM it would otherwise get at its release (a pilot is counted at
+all the RAM room when released). A held job does not block others when it is held for a reason other than room (its
+group is full or paused), or when it would be short even with every admitted job on the host ended, because outside
+use and holds alone leave too little.
 
 ### Resizing a job
 
