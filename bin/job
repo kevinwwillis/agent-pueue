@@ -2841,26 +2841,26 @@ def _fair_fit(settings, room, fairs, q, got):
 
 def _gpu_wait(settings, room, q, lack, running):
     """When the GPUs a held job is short of should free: None if enough cards fit it now, else start_estimate()'s
-    answer for the GPUs alone. A card that is busy while a running job holds memory on it waits for that job."""
+    answer for the GPUs alone. A busy card that running jobs hold memory on waits for all of them: which one makes
+    the load is not known."""
     n = q["size"].get("gpus") or 0
     usable = _usable_gpus(settings, room, q) if n else {}
     own = _lack(settings, room, q)  # lack may hold only what it shares with the job it waits behind
     fitting = len([u for u in usable if "gpu:" + u not in lack and "gpu:" + u not in own])
     if fitting >= n:
         return None
-    ours = {r for _, frees, _ in running for r, b in frees.items() if b}
-    short = {}
-    for u, g in usable.items():
-        r = "gpu:" + u
-        if r in lack:
-            short[r] = max(_gpu_need(settings, q) - g["room"], 1) if r in ours else lack[r]
+    short = {"gpu:" + u: lack["gpu:" + u] for u in usable if "gpu:" + u in lack}
+    for r, amount in short.items():
+        ours = sum(frees.get(r) or 0 for _, frees, _ in running)
+        if amount <= 0 and ours:
+            short[r] = max(_gpu_need(settings, q) - usable[r[4:]]["room"], ours - 1, 1)
     return start_estimate(short, running, n, fitting)
 
 
 def _gpu_reason(settings, room, q):
     """Why a held job does not fit, looking at its GPUs alone."""
     free = {"room": math.inf, "placed_room": math.inf}
-    return fits(settings, dict(room, ram=free, cpu=dict(room["cpu"], **free)), q)[1]
+    return fits(settings, dict(room, pressure_ok=True, ram=free, cpu=dict(room["cpu"], **free)), q)[1]
 
 
 def _submit_reason(settings, adm, job, st=None):
@@ -4482,6 +4482,8 @@ class Loop:
                         and fits(self.s, self.room_empty, q, q.get("data_disk"))[0]):
                     # it would fit once admitted jobs end, so younger jobs must not take that room
                     short, why = self._short_of(room, q), q["reason_core"]
+                    if not short:  # short of a card's time share only, which no room kept gives it
+                        continue
                     if self._gpu_is_far(room, q, short, ending, now):
                         # room kept now would only stand idle until then
                         short = {r: n for r, n in short.items() if r.startswith("gpu:")}

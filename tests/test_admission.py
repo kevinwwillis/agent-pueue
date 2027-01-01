@@ -832,6 +832,26 @@ class ResizeRules(unittest.TestCase):
         self.assertIsNone(wait(held(gpus=1, gpu_mem=2 * GB), running))  # the small card fits it now
         self.assertIsNone(wait(held(), running))
 
+    def test_a_busy_gpu_shared_by_running_jobs_waits_for_the_last(self):
+        room = self.gpu_room(c=card(0, util=100))
+        q, long = held(gpus=1, gpu_mem=5 * GB), 36000.0
+        running = [(600.0, {"gpu:c": GB}, "T-short"), (long, {"gpu:c": 5 * GB}, "T-long")]
+        lack = self.j._lack(self.s, room, q)
+        self.assertEqual(self.j._gpu_wait(self.s, room, q, lack, running)[0], (long, "T-long"))
+        self.assertIsNone(self.j._gpu_wait(self.s, room, q, lack, running + [(None, {"gpu:c": GB}, "T-x")])[0])
+
+    def test_a_job_behind_another_gets_the_estimate_of_what_they_both_wait_for(self):
+        room = self.gpu_room(c=card(21 * GB))  # the younger job fits; 9 GB are lacking for it and the older one
+        running = [(200.0, {"gpu:c": GB}, "T-1"), (5000.0, {"gpu:c": 12 * GB}, "T-2")]
+        q = held(gpus=1, gpu_mem=GB)
+        self.assertTrue(self.j.fits(self.s, room, q)[0])
+        self.j.Loop._estimate_text(types.SimpleNamespace(s=self.s), q, room, {"gpu:c": 9 * GB}, running, 100.0)
+        self.assertEqual(q["start_estimate"], 5000.0)
+
+    def test_the_gpu_reason_leaves_out_memory_pressure(self):
+        room = dict(self.gpu_room(c=card(20 * GB)), pressure_ok=False, psi=50.0)
+        self.assertIn("needs 1 GPU(s)", self.j._gpu_reason(self.s, room, held(gpus=1, gpu_mem=9 * GB)))
+
     def test_a_job_whose_gpu_fits_gets_an_estimate_for_its_ram(self):
         room = self.gpu_room(small=card(0, total=8 * GB), big=card(20 * GB, util=100, index=1))
         q = held(gpus=1, gpu_mem=4 * GB, ram=80 * GB)

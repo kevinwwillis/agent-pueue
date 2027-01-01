@@ -483,7 +483,8 @@ the running jobs on them), or no time is known, only those GPUs are kept for it:
 before its GPU frees would stand idle and not start it sooner. The next oldest job then gets its own room kept in the
 same way, up to the first one that has all it lacks kept. The lead time is for jobs already let in to end: a job that
 outlives it can delay the oldest one. A GPU that an admitted job holds memory on counts as free of load once that job
-ends, so a busy card does not turn the rule off.
+ends, so a busy card does not turn the rule off. A busy card shared by several admitted jobs is expected when the last
+of them ends, as the loop can't tell which one makes the load.
 
 ### Resizing a job
 
