@@ -462,11 +462,12 @@ when the first job grows back. The record keeps the measured peaks, so the next 
 
 Release is oldest first. Once the oldest held job has waited `fairness_wait_min`, a younger job is released only if it
 takes nothing from a resource on which the oldest job is short, or takes little of it; a resource is one GPU card, or
-one host's RAM, CPU or disk. A card too small for the oldest job even when empty is not one it is short on. Little
-means: what the younger job is counted at on each such resource (RAM at its hard limit, CPU at its size, GPU memory at
-its size), added to what the younger jobs already let past the oldest and still in flight take there, stays under
-`fairness_small_fraction` of what the oldest lacks of it. What it lacks is the smaller of its shortfall now and its
-shortfall when it was first blocked, kept in its queue entry, so a stream of small jobs cannot set it back by more
+one host's RAM, CPU or disk. A card whose total memory less `gpu_headroom_mb` is under what the oldest job needs is
+not one it is short on. A younger job matched to a card that is kept is tried on the other cards before it waits.
+Little means: what the younger job is counted at on each such resource (RAM at its hard limit, CPU at its size, GPU
+memory at its size), added to what the younger jobs already let past the oldest and still in flight take there, stays
+under `fairness_small_fraction` of what the oldest lacks of it. What it lacks is the smaller of its shortfall now and
+its shortfall when it was first blocked, kept in its queue entry, so a stream of small jobs cannot set it back by more
 than that share; a held resize of the oldest job starts that measure again from its new size. A resource it is short
 of in a way no amount measures (a GPU busy over `gpu_busy_max_pct`, a busy disk) lacks 0, so no younger job takes from
 it, as before. A pilot lacks the RAM it is short of its floor (`pilot.ram_floor_gb`, or its size if larger), like any

@@ -794,6 +794,32 @@ class ResizeRules(unittest.TestCase):
         room = self.gpu_room(small=card(6 * GB, total=8 * GB), big=card(20 * GB, index=1))
         self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, gpu_mem=5 * GB))), {"gpu:small", "gpu:big"})
 
+    def test_a_gpu_is_too_small_by_its_total_less_the_headroom(self):
+        edge = int(8 * GB - self.s["gpu_headroom_mb"] * 10 ** 6)
+        room = self.gpu_room(small=card(7 * GB, total=8 * GB), busy=card(0, total=8 * GB, util=100, index=1))
+        self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, gpu_mem=edge))), {"gpu:small", "gpu:busy"})
+        self.assertEqual(self.j._lack(self.s, room, held(gpus=1, gpu_mem=edge + 1)), {})
+        room = self.gpu_room(tiny=card(0, total=2 * GB, util=100), big=card(0, util=100, index=1))
+        self.assertEqual(set(self.j._lack(self.s, room, held(gpus=1, pilot=True))) - {"ram"}, {"gpu:big"})
+
+    def test_a_younger_job_takes_a_free_gpu_instead_of_the_one_kept(self):
+        room = self.gpu_room(small=card(0, total=8 * GB), big=card(18 * GB, index=1))  # best fit is the big card
+        fair = {"lack": {"gpu:big": 5 * GB}, "taken": {}}
+        for q in (held(gpus=1, gpu_mem=4 * GB), held(gpus=1, gpu_mem=4 * GB, pilot=True)):
+            r = dict(room, ram=dict(room["ram"], room=40 * GB))
+            if q["pilot"]:
+                r["gpus"] = dict(r["gpus"], big=dict(r["gpus"]["big"], room=7.5 * GB))  # a pilot takes the most room
+            ok, got = self.j.fits(self.s, r, q)
+            self.assertEqual(got["gpus"], ["big"])
+            passes, taken, got = self.j._fair_fit(self.s, r, fair, q, got)
+            self.assertEqual((passes, taken, got["gpus"]), (True, {}, ["small"]))
+        two = held(gpus=2, gpu_mem=4 * GB)  # it cannot do without the kept card
+        passes, taken, got = self.j._fair_fit(self.s, room, fair, two, self.j.fits(self.s, room, two)[1])
+        self.assertEqual((passes, taken), (False, {"gpu:big": 4 * GB}))
+        q = held(gpus=1, gpu_mem=4 * GB)  # short of RAM too: another card does not help
+        fair = {"lack": {"gpu:big": 5 * GB, "ram": GB}, "taken": {}}
+        self.assertFalse(self.j._fair_fit(self.s, room, fair, q, self.j.fits(self.s, room, q)[1])[0])
+
     def test_a_gpu_too_small_for_a_job_does_not_count_in_its_estimate(self):
         room = self.gpu_room(small=card(0, total=8 * GB), b=card(20 * GB, index=1), c=card(20 * GB, index=2))
         q = held(gpus=2, gpu_mem=10 * GB)
@@ -2960,10 +2986,13 @@ class LoopTests(Base):
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
         big = self.submit_sized("echo big", gpu_mem=9 * GB, **gpu)
         now[0] += 120  # past the one-minute fairness wait
-        on_large = self.submit_sized("echo large", gpu_mem=2 * GB, constraints={"gpu_model": "L"}, **gpu)
-        on_small = self.submit_sized("echo small", gpu_mem=4 * GB, constraints={"gpu_model": "S"}, **gpu)
+        on_large = self.submit_sized("echo large", gpu_mem=2 * GB, gpu_model="L", **gpu)
+        on_small = self.submit_sized("echo small", gpu_mem=4 * GB, gpu_model="S", **gpu)
+        either = self.submit_sized('echo "cvd=$CUDA_VISIBLE_DEVICES"', gpu_mem=2 * GB, **gpu)  # best fit: the large
         try:
             self.assertTrue(self.cycles(loop, lambda: self.status(on_small["data"]["id"]) == "Done"))
+            self.assertTrue(self.cycles(loop, lambda: self.status(either["data"]["id"]) == "Done"))
+            self.assertIn("cvd=%s" % small, self.wait(either["data"]["id"], either["data"]["token"]).stdout)
             self.assertEqual(self.status(big["data"]["id"]), "Stashed")
             self.assertEqual(self.status(on_large["data"]["id"]), "Stashed")  # the card it can use is still kept
             with open(os.path.join(self.state, "room.json")) as f:

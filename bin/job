@@ -2276,7 +2276,7 @@ def _usable_gpus(settings, room, q):
     model = (q.get("constraints") or {}).get("gpu_model")
     need = _gpu_need(settings, q)
     return {u: g for u, g in room["gpus"].items() if (not model or model.lower() in g["name"].lower())
-            and g["total"] - settings["gpu_headroom_mb"] * MB >= need}
+            and g["total"] - settings["gpu_headroom_mb"] * MB >= max(need, 1)}
 
 
 def _lack(settings, room, q):
@@ -2818,6 +2818,21 @@ def _fair_pass(settings, fair, q, got):
     return ok, {r: need.get(r, 0) for r in hit}
 
 
+def _fair_fit(settings, room, fair, q, got):
+    """_fair_pass for a job that fits, tried again on the other GPUs when the ones it was matched to are kept for the
+    oldest job: a job that can start on a free card does not wait for a kept one. Returns (passes, the resources it
+    takes from the oldest job, its assignment)."""
+    passes, taken = _fair_pass(settings, fair, q, got)
+    if not passes and any("gpu:" + u in fair["lack"] for u in got["gpus"]):
+        others = {u: g for u, g in room["gpus"].items() if "gpu:" + u not in fair["lack"]}
+        ok, other = fits(settings, dict(room, gpus=others), q, q.get("data_disk"))
+        if ok:
+            ok, other_taken = _fair_pass(settings, fair, q, other)
+            if ok:
+                return True, other_taken, other
+    return passes, taken, got
+
+
 def _submit_reason(settings, adm, job, st=None):
     """Why a job just submitted is held, and the exit-137 hint or None, from pueue's groups and the loop's last
     snapshot, by the checks the loop makes in this order: its group, the room, the fairness rule (the loop gives its
@@ -2847,7 +2862,7 @@ def _submit_reason(settings, adm, job, st=None):
         return got, _ram_hint(job, _lack(settings, room, job) if room else None)
     fair = snap.get("fairness")
     if isinstance(fair, dict) and isinstance(fair.get("lack"), dict) and isinstance(fair.get("taken"), dict):
-        passes, _ = _fair_pass(settings, fair, job, got)
+        passes, _, _ = _fair_fit(settings, room, fair, job, got)
         if not passes:
             return "waiting behind an older job, %s (token %s), that needs: %s" % (
                 _shown_task(fair.get("task")), fair.get("token"), fair.get("reason")), None
@@ -4404,7 +4419,7 @@ class Loop:
                 # share is a budget kept with the oldest job over cycles: the jobs let past it that still run, together,
                 # take less than the share of the smaller of what it lacked when it was first blocked and what it
                 # lacks now, so a stream of small jobs cannot hold it back for long.
-                passes, passed = _fair_pass(self.s, {"lack": blocked, "taken": taken}, q, got)
+                passes, passed, got = _fair_fit(self.s, room, {"lack": blocked, "taken": taken}, q, got)
                 if passes and passed:
                     for r, n in passed.items():
                         taken[r] = taken.get(r, 0) + n
