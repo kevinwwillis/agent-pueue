@@ -478,6 +478,14 @@ all the RAM room when released). A held job does not block others when it is hel
 group is full or paused), or when it would be short even with every admitted job on the host ended, because outside
 use and holds alone leave too little.
 
+RAM the oldest job will not need is lent. When its start estimate is known, the RAM that running jobs due by then
+free, less what it lacks now, is left over at its start; a younger job counted at no more than that may start, however
+long it runs, as it does not delay the oldest one. A running job past its projected end counts for nothing there, and
+`fairness_small_fraction` of the oldest job's own need is kept back, as outside use moves. The amount is worked out
+again each cycle from the room as it is, so jobs let in this way use it up, and it is apart from the small share above.
+It holds as far as the projected ends do: if outside use grows past what is kept back, or a job frees less than it was
+counted at, the oldest job waits for the next one to end. CPU, disks and GPUs are not lent.
+
 While the GPUs the oldest job is short on are not expected within `fairness_gpu_ahead_min` (from the projected ends of
 the running jobs on them), or no time is known, only those GPUs are kept for it: RAM, CPU or a disk kept for hours
 before its GPU frees would stand idle and not start it sooner. The next oldest job then gets its own room kept in the

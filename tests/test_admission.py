@@ -3054,7 +3054,7 @@ class LoopTests(Base):
         first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB, gpus=1, gpu_mem=9 * GB)  # leaves 5 GB of RAM
         self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
-        big = self.submit_sized("echo big", cpus=1, ram=4 * GB, gpus=1, gpu_mem=9 * GB)
+        big = self.submit_sized("echo big", cpus=1, ram=6 * GB, gpus=1, gpu_mem=9 * GB)
         self.addCleanup(lambda: self.drop(big["data"]["id"]))
         now[0] += 120  # past the one-minute fairness wait
         self.host.set(cards=[{"index": 0, "uuid": CARD, "name": "L", "total": 12 * GB, "free": 12 * GB, "util": util}])
@@ -3109,6 +3109,50 @@ class LoopTests(Base):
             loop.cycle()
         self.assertEqual(self.status(third["data"]["id"]), "Stashed")
         self.assertEqual([list(f["lack"]) for f in self.fairness()], [["gpu:" + CARD], ["ram"]])
+
+    # -- TASK-033: RAM the oldest job will not need is lent to younger ones ---------------------------------------
+
+    def test_ram_left_over_when_the_oldest_can_start_is_lent(self):
+        now = [time.time()]
+        self.host.set(avail=12 * GB)
+        loop = self.loop(clock=lambda: now[0])
+        first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, counted at its 6 GB limit: 5 GB left
+        self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
+        self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
+        big = self.submit_sized("echo big", cpus=1, ram=4 * GB)  # lacks 1 GB; 5 GB are left over once first ends
+        self.addCleanup(lambda: self.drop(big["data"]["id"]))
+        now[0] += 120  # past the one-minute fairness wait
+        frees = loop._frees
+        loop._frees = lambda q, t: ((now[0] + 5 * 3600 if q["token"] == first["data"]["token"] else None,)
+                                    + frees(q, t)[1:])
+        # of the 5 GB, 0.6 GB are kept back: a 3 GB limit fits in the rest, 1.5 GB more does not (2 GB are free)
+        lent = self.submit_sized("sleep 60", cpus=1, ram=2 * GB)
+        self.addCleanup(lambda: self.job("kill", "local", str(lent["data"]["id"])))
+        over = self.submit_sized("sleep 1", cpus=1, ram=1 * GB)
+        self.addCleanup(lambda: self.drop(over["data"]["id"]))
+        self.assertTrue(self.cycles(loop, lambda: self.status(lent["data"]["id"]) == "Running"))
+        for _ in range(4):
+            self.host.tick()
+            loop.cycle()
+        self.assertEqual(self.status(over["data"]["id"]), "Stashed")
+        self.assertEqual(self.status(big["data"]["id"]), "Stashed")
+        kept, = self.fairness()
+        self.assertAlmostEqual(kept["spare"]["ram"] / GB, 1.4, places=1)
+        self.assertEqual(kept["taken"], {})
+        self.job("kill", "local", str(first["data"]["id"]))  # the oldest starts while the lent RAM is still in use
+        self.assertTrue(self.cycles(loop, lambda: self.status(big["data"]["id"]) == "Done"))
+        self.assertEqual(self.status(lent["data"]["id"]), "Running")
+
+    def test_spare_ram_counts_only_jobs_due_by_the_start(self):
+        q = {"size": {"ram": 4 * GB}, "start_estimate": 200.0}  # a 6 GB limit
+        def spare(running, lack={"ram": 1 * GB}, **over):
+            return self.j._spare_ram(self.settings, dict(q, **over), lack,
+                                     [(end, {"ram": n * GB}, "T") for end, n in running], 100.0) / GB
+        self.assertAlmostEqual(spare([(200.0, 6)]), 4.4, places=5)
+        self.assertAlmostEqual(spare([(200.0, 6), (201.0, 6), (None, 6)]), 4.4, places=5)
+        self.assertEqual(spare([(90.0, 6), (200.0, 1)]), 0)  # past its projected end: it may not end soon
+        self.assertEqual(spare([(200.0, 6)], start_estimate=None), 0)
+        self.assertEqual(spare([(200.0, 6)], lack={"cpu": 1}), 0)
 
     # -- review 1 of TASK-007.01-04 ------------------------------------------------------------------------------
 

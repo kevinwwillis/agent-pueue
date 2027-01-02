@@ -35,7 +35,7 @@ import time
 import traceback
 import uuid
 
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 PROTOCOL = 3
 # Protocol 4 is sent only by a submit that asks for normal priority. A host that predates the
 # option accepts 3 only, so it refuses such a request instead of queueing it at idle priority.
@@ -2810,14 +2810,30 @@ def _job_need(q, got):
 
 
 def _fair_pass(settings, fair, q, got):
-    """Whether the fairness rule lets a job that fits start past the oldest held job, fair = {lack, taken} (what that
-    job lacks and what younger jobs let past it take): it may if it takes nothing it lacks, or together with those
-    jobs under fairness_small_fraction of each such resource. Returns (passes, the resources it takes from it)."""
+    """Whether the fairness rule lets a job that fits start past the oldest held job, fair = {lack, taken, spare} (what
+    that job lacks, what younger jobs let past it take, and what will be left over when it can start): it may if, of
+    each resource that job lacks, it takes nothing, no more than is spare, or together with those jobs under
+    fairness_small_fraction. Returns (passes, the resources it takes from it)."""
     hit = set(fair["lack"]) & _job_resources(q, got)
     need = _job_need(q, got)
     small = settings["fairness_small_fraction"]
-    ok = not hit or all((fair["taken"].get(r, 0) + need.get(r, math.inf)) < small * fair["lack"][r] for r in hit)
+    spare = fair.get("spare") or {}  # a snapshot written before 0.9.8 has none
+    ok = all(need.get(r, math.inf) <= spare.get(r, 0)
+             or fair["taken"].get(r, 0) + need.get(r, math.inf) < small * fair["lack"][r] for r in hit)
     return ok, {r: need.get(r, 0) for r in hit}
+
+
+def _spare_ram(settings, q, lack, running, now):
+    """RAM a held job will not need when it can start: what the running jobs due to end by its start estimate free, less
+    what it lacks now. Lent to younger jobs, it does not delay it, however long they run. A job past its projected end
+    counts for nothing, as it may not end soon. fairness_small_fraction of the job's need is kept back, as outside use
+    moves. 0 when no start estimate is known."""
+    start = q.get("start_estimate")
+    if not start or "ram" not in lack:
+        return 0
+    need = _pilot_ram_need(settings, q["size"]) if q.get("pilot") else ram_limit(settings, q["size"]["ram"])
+    freed = sum(frees.get("ram") or 0 for end, frees, _ in running if end and now < end <= start)
+    return max(0, freed - lack["ram"] - settings["fairness_small_fraction"] * need)
 
 
 def _fair_fit(settings, room, fairs, q, got):
@@ -4425,7 +4441,7 @@ class Loop:
                 running[t.get("group")] = running.get(t.get("group"), 0) + 1
         # the jobs room is kept for: the oldest waiting one, and, while only its GPUs are kept, the next ones up to the
         # first that has all it lacks kept. lack: {resource: what it lacks of it}; taken: what younger jobs released
-        # past it, and still in flight, take of each of those resources
+        # past it, and still in flight, take of each of those resources; spare: RAM left over when it can start
         fairs, blockers, closed = [], [], False
         inflight = {q["token"] for q in queue if q.get("state") == "released"}
         ending = [self._frees(q, now) for q in queue if q.get("state") == "released"]  # for start estimates
@@ -4458,6 +4474,8 @@ class Loop:
                 fair, passed, got = _fair_fit(self.s, room, fairs, q, got)
                 if fair is None:
                     for f, blocker, took in zip(fairs, blockers, passed):
+                        for r in [r for r, n in took.items() if n <= f["spare"].get(r, 0)]:
+                            f["spare"][r] -= took.pop(r)  # no part of the small share; the next cycle sees less room
                         if took:
                             for r, n in took.items():
                                 f["taken"][r] = f["taken"].get(r, 0) + n
@@ -4492,6 +4510,7 @@ class Loop:
                             continue  # those cards are kept already
                     else:
                         closed = True
+                    spare = {"ram": _spare_ram(self.s, q, short, ending, now)}
                     if q.get("fair_base") is None:
                         q["fair_base"], q["fair_base_at"] = {}, time.time()
                     base = q["fair_base"]
@@ -4505,7 +4524,7 @@ class Loop:
                         for r, v in n.items():
                             taken[r] = taken.get(r, 0) + v
                     fairs.append({"token": q["token"], "task": q["task"], "reason": why, "lack": short,
-                                  "taken": taken})
+                                  "taken": taken, "spare": spare})
                     blockers.append(q)
                     self.adm.save(q)
                 continue

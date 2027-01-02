@@ -388,10 +388,11 @@ when it fits. The design is [admission.md](admission.md). On such a host:
   needs to get it started.
 - Release is oldest first. Once the oldest held job has waited `fairness_wait_min` (30 minutes), younger jobs that
   need the room it lacks wait behind it, except a small one: one counted at under a tenth
-  (`fairness_small_fraction`) of what the oldest still lacks of each resource they share. A GPU too small for
+  (`fairness_small_fraction`) of what the oldest still lacks of each resource they share. RAM that will be left over
+  when the oldest can start, by the projected ends of the running jobs, is lent to younger jobs too. A GPU too small for
   the oldest (its total less the headroom) is never kept for it, and a younger job takes a free GPU over a kept one.
   While the GPU the oldest needs is more than `fairness_gpu_ahead_min` (2 hours) away, or its time is not known,
-  only that GPU is kept for it, not RAM, CPU or a disk. A GPU job that appends to `$JOB_PROGRESS` gives that time.
+  only that GPU is kept for it, not RAM, CPU or a disk. A job that appends to `$JOB_PROGRESS` gives these times.
 - `job resize HOST ID [--token T] [--ram SIZE] [--cpus N]` (at least one of the two) changes an admitted job's
   size. A held job may take any size the host could run, keeps its place in the queue, and is refused a RAM size
   below the highest RAM peak of an earlier finished run of the same task id there (of the same session's runs when
