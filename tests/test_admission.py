@@ -1288,7 +1288,7 @@ class LoopTests(Base):
         loop = self.loop(clock=lambda: now[0])
         first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, and is counted at its 6 GB limit
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
-        big = self.submit_sized("echo big", cpus=1, ram=4 * GB)    # 5 GB free: short, but fits once first ends
+        big = self.submit_sized("echo big", cpus=1, ram=6 * GB)    # 5 GB free: short, but fits once first ends
         self.assertTrue(big["ok"], big)
         now[0] += 120  # past the one-minute fairness wait
         small = self.submit_sized("echo small", cpus=1, ram=2 * GB)  # fits (3 GB), but takes RAM the big one needs
@@ -2988,10 +2988,10 @@ class LoopTests(Base):
         loop = self.loop(clock=lambda: now[0])
         first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, counted at its 6 GB limit: 5 GB left
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
-        big = self.submit_sized("echo big", cpus=1, ram=4 * GB)    # lacks 1 GB of RAM
+        big = self.submit_sized("echo big", cpus=1, ram=6800 * 10 ** 6)  # lacks 5.2 GB; nothing is left over
         now[0] += 120  # past the one-minute fairness wait
-        # each tiny job is counted at 60 MB, under a tenth of what the oldest lacks; two of them are not
-        tiny = [self.submit_sized("sleep 30", cpus=0.1, ram=40 * 10 ** 6) for _ in range(2)]
+        # each tiny job is counted at 300 MB, under a tenth of what the oldest lacks; two of them are not
+        tiny = [self.submit_sized("sleep 30", cpus=0.1, ram=200 * 10 ** 6) for _ in range(2)]
         try:
             for _ in range(3):
                 self.host.tick()
@@ -3003,7 +3003,7 @@ class LoopTests(Base):
                 reasons = {h["token"]: h["reason"] for h in json.load(f)["held"]}
             why = reasons[tiny[1]["data"]["token"]]
             # TASK-007.04: it names the older job and what that job needs, and says no start can be estimated
-            self.assertIn("waiting behind an older job, T-adm (token %s), that needs: needs 6.0 GB RAM"
+            self.assertIn("waiting behind an older job, T-adm (token %s), that needs: needs 10.2 GB RAM"
                           % big["data"]["token"], why)
             self.assertIn("start estimate: none known: a running job that holds that room has no projected end", why)
             self.assertNotIn("exit 137", why)  # the older job's hint is its own, said once
@@ -3114,19 +3114,16 @@ class LoopTests(Base):
 
     def test_ram_left_over_when_the_oldest_can_start_is_lent(self):
         now = [time.time()]
-        self.host.set(avail=12 * GB)
+        self.host.set(avail=16 * GB)
         loop = self.loop(clock=lambda: now[0])
-        first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, counted at its 6 GB limit: 5 GB left
+        first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, counted at its 6 GB limit: 9 GB left
         self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
-        big = self.submit_sized("echo big", cpus=1, ram=4 * GB)  # lacks 1 GB; 5 GB are left over once first ends
+        # needs 10.5 GB, so what first frees and 4.5 GB of what is free now; 1.05 GB more are kept back
+        big = self.submit_sized("echo big", cpus=1, ram=7 * GB)
         self.addCleanup(lambda: self.drop(big["data"]["id"]))
         now[0] += 120  # past the one-minute fairness wait
-        frees = loop._frees
-        loop._frees = lambda q, t: ((now[0] + 5 * 3600 if q["token"] == first["data"]["token"] else None,)
-                                    + frees(q, t)[1:])
-        # of the 5 GB, 0.6 GB are kept back: a 3 GB limit fits in the rest, 1.5 GB more does not (2 GB are free)
-        lent = self.submit_sized("sleep 60", cpus=1, ram=2 * GB)
+        lent = self.submit_sized("sleep 60", cpus=1, ram=2 * GB)  # 3 GB of the 3.45
         self.addCleanup(lambda: self.job("kill", "local", str(lent["data"]["id"])))
         over = self.submit_sized("sleep 1", cpus=1, ram=1 * GB)
         self.addCleanup(lambda: self.drop(over["data"]["id"]))
@@ -3137,22 +3134,52 @@ class LoopTests(Base):
         self.assertEqual(self.status(over["data"]["id"]), "Stashed")
         self.assertEqual(self.status(big["data"]["id"]), "Stashed")
         kept, = self.fairness()
-        self.assertAlmostEqual(kept["spare"]["ram"] / GB, 1.4, places=1)
+        self.assertAlmostEqual(kept["spare"]["ram"] / GB, 0.45, places=2)
         self.assertEqual(kept["taken"], {})
         self.job("kill", "local", str(first["data"]["id"]))  # the oldest starts while the lent RAM is still in use
         self.assertTrue(self.cycles(loop, lambda: self.status(big["data"]["id"]) == "Done"))
         self.assertEqual(self.status(lent["data"]["id"]), "Running")
 
-    def test_spare_ram_counts_only_jobs_due_by_the_start(self):
-        q = {"size": {"ram": 4 * GB}, "start_estimate": 200.0}  # a 6 GB limit
-        def spare(running, lack={"ram": 1 * GB}, **over):
-            return self.j._spare_ram(self.settings, dict(q, **over), lack,
+    def test_spare_ram_is_the_least_left_over_in_any_order(self):
+        def spare(running, lack=None, ram=4 * GB, **over):  # a 6 GB limit: 0.6 GB are kept back
+            return self.j._spare_ram(self.settings, dict({"size": {"ram": ram}}, **over), lack or {"ram": 1 * GB},
                                      [(end, {"ram": n * GB}, "T") for end, n in running], 100.0) / GB
-        self.assertAlmostEqual(spare([(200.0, 6)]), 4.4, places=5)
-        self.assertAlmostEqual(spare([(200.0, 6), (201.0, 6), (None, 6)]), 4.4, places=5)
-        self.assertEqual(spare([(90.0, 6), (200.0, 1)]), 0)  # past its projected end: it may not end soon
-        self.assertEqual(spare([(200.0, 6)], start_estimate=None), 0)
+        for running, want in (
+                ([(200.0, 6)], 4.4), ([(None, 6)], 4.4),
+                ([(200.0, 6), (300.0, 2)], 4.4),     # the later one ends second
+                ([(200.0, 6), (None, 2)], 0.4),      # it may end first, and then frees 1 GB too much only
+                ([(200.0, 6), (90.0, 2)], 0.4),      # past its projected end: the same
+                ([(200.0, 0.5), (300.0, 6)], 4.9), ([(None, 0.5), (300.0, 6)], 4.4),
+                ([(None, 0.5), (None, 0.5), (None, 6)], 0), ([(200.0, 0.5)], 0), ([], 0)):
+            with self.subTest(running=running):
+                self.assertAlmostEqual(spare(running), want, places=5)
         self.assertEqual(spare([(200.0, 6)], lack={"cpu": 1}), 0)
+        self.assertAlmostEqual(spare([(200.0, 6)], ram=8 * GB), 3.8, places=5)  # kept back: a tenth of its need
+        self.assertEqual(spare([(None, 0.01 + i * 1e-9 * 2 ** i) for i in range(30)], lack={"ram": 50 * GB}), 0)
+
+    def test_the_fairness_pass_of_a_job_counted_at_no_gpu_memory(self):
+        q = {"size": {"cpus": 1, "ram": GB}}
+        got = {"ram_counted": GB, "gpus": [CARD], "gpu_counted": {CARD: 0}}
+        fair = {"lack": {"gpu:" + CARD: 0.0}, "taken": {}, "spare": {"ram": 9 * GB}}
+        self.assertFalse(self.j._fair_pass(self.settings, fair, q, got)[0])  # a busy card is still kept
+
+    def test_a_job_let_past_on_the_small_share_uses_up_what_is_lent(self):
+        now = [time.time()]
+        self.host.set(avail=31 * GB)
+        loop = self.loop(clock=lambda: now[0])
+        first = self.submit_sized("sleep 60", cpus=1, ram=16 * GB)  # 24 GB with its limit: 6 GB left
+        self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
+        self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
+        big = self.submit_sized("echo big", cpus=1, ram=17200 * 10 ** 6)  # lacks 19.8 GB; 1.62 GB are lent
+        self.addCleanup(lambda: self.drop(big["data"]["id"]))
+        now[0] += 120
+        small = self.submit_sized("sleep 60", cpus=1, ram=1200 * 10 ** 6)  # 1.8 GB: under a tenth of 19.8
+        self.addCleanup(lambda: self.job("kill", "local", str(small["data"]["id"])))
+        next_one = self.submit_sized("sleep 60", cpus=1, ram=1000 * 10 ** 6)  # 1.5 GB: nothing is left for it
+        self.addCleanup(lambda: self.drop(next_one["data"]["id"]))
+        self.assertTrue(self.cycles(loop, lambda: self.status(small["data"]["id"]) == "Running"))
+        self.assertEqual(self.status(next_one["data"]["id"]), "Stashed")
+        self.assertEqual([f["spare"]["ram"] for f in self.fairness()], [0])
 
     # -- review 1 of TASK-007.01-04 ------------------------------------------------------------------------------
 
@@ -3351,13 +3378,13 @@ class LoopTests(Base):
         first = self.submit_sized("sleep 60", cpus=1, ram=4 * GB)  # runs, counted at its 6 GB limit: 5 GB left
         self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
         self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
-        big = self.submit_sized("echo big", cpus=1, ram=4 * GB)  # lacks 1 GB of RAM
+        big = self.submit_sized("echo big", cpus=1, ram=6 * GB)  # lacks 4 GB of RAM
         self.addCleanup(self.drop, big["data"]["id"])
         self.assertIn("ends in exit 137", big["data"]["held_hint"])  # its size was not measured
         now[0] += 120
         self.host.tick()
         loop.cycle()
-        # fits the 5 GB room (3 GB limit), but takes far over a tenth of the 1 GB the oldest lacks
+        # fits the 5 GB room (3 GB limit), but takes far over a tenth of the 4 GB the oldest lacks
         r = self.submit_sized("echo young", cpus=1, ram=2 * GB)
         self.addCleanup(self.drop, r["data"]["id"])
         self.assertIn("waiting behind an older job, T-adm (token %s)" % big["data"]["token"], r["data"]["held_reason"])

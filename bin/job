@@ -2818,22 +2818,35 @@ def _fair_pass(settings, fair, q, got):
     need = _job_need(q, got)
     small = settings["fairness_small_fraction"]
     spare = fair.get("spare") or {}  # a snapshot written before 0.9.8 has none
-    ok = all(need.get(r, math.inf) <= spare.get(r, 0)
+    ok = all(need.get(r, math.inf) <= spare.get(r, -1)
              or fair["taken"].get(r, 0) + need.get(r, math.inf) < small * fair["lack"][r] for r in hit)
     return ok, {r: need.get(r, 0) for r in hit}
 
 
 def _spare_ram(settings, q, lack, running, now):
-    """RAM a held job will not need when it can start: what the running jobs due to end by its start estimate free, less
-    what it lacks now. Lent to younger jobs, it does not delay it, however long they run. A job past its projected end
-    counts for nothing, as it may not end soon. fairness_small_fraction of the job's need is kept back, as outside use
-    moves. 0 when no start estimate is known."""
-    start = q.get("start_estimate")
-    if not start or "ram" not in lack:
+    """RAM a held job will not need when it can start, whichever running jobs end first: lent to younger jobs, it does
+    not delay it, however long they run. Jobs with a projected end end in that order; one without, or past it, may end
+    at any time. Of every set of jobs that can end first and free what it lacks, the least left over counts, less
+    fairness_small_fraction of its need, as outside use moves. What else it lacks only makes it start later, with more
+    RAM free. 0 when no set of them frees enough."""
+    if "ram" not in lack:
+        return 0
+    dated = sorted((end, frees.get("ram") or 0) for end, frees, _ in running if end and end > now)
+    sums, best = {0}, math.inf  # sums: what sets of the others free, while that is not enough
+    for n in [frees.get("ram") or 0 for end, frees, _ in running if not end or end <= now]:
+        more = {x + n for x in sums}
+        best = min([best] + [x for x in more if x >= lack["ram"]])
+        sums |= {x for x in more if x < lack["ram"]}
+        if len(sums) > 20000:
+            return 0  # too many sets to look at in a cycle
+    freed = 0
+    for _, n in dated:
+        freed += n
+        best = min([best] + [x + freed for x in sums if x + freed >= lack["ram"]])
+    if best == math.inf:
         return 0
     need = _pilot_ram_need(settings, q["size"]) if q.get("pilot") else ram_limit(settings, q["size"]["ram"])
-    freed = sum(frees.get("ram") or 0 for end, frees, _ in running if end and now < end <= start)
-    return max(0, freed - lack["ram"] - settings["fairness_small_fraction"] * need)
+    return max(0, best - lack["ram"] - settings["fairness_small_fraction"] * need)
 
 
 def _fair_fit(settings, room, fairs, q, got):
@@ -4474,8 +4487,11 @@ class Loop:
                 fair, passed, got = _fair_fit(self.s, room, fairs, q, got)
                 if fair is None:
                     for f, blocker, took in zip(fairs, blockers, passed):
-                        for r in [r for r, n in took.items() if n <= f["spare"].get(r, 0)]:
-                            f["spare"][r] -= took.pop(r)  # no part of the small share; the next cycle sees less room
+                        ram = took.get("ram")
+                        if ram is not None:
+                            if ram <= f["spare"]["ram"]:
+                                del took["ram"]  # lent, so no part of the small share
+                            f["spare"]["ram"] = max(0, f["spare"]["ram"] - ram)
                         if took:
                             for r, n in took.items():
                                 f["taken"][r] = f["taken"].get(r, 0) + n
