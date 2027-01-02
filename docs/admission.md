@@ -482,11 +482,13 @@ RAM the oldest job will not need is lent. When enough running jobs have ended fo
 a younger job counted at no more than that may start, however long it runs, as it does not delay the oldest one. Which
 jobs end first is not known for sure, so the loop takes the least that could be left over: jobs with a projected end
 are taken to end in that order, and a job without one, or past it, may end at any time. So one running job of unknown
-length that frees only just enough means nothing is lent. `fairness_small_fraction` of the oldest job's own need is
+length that frees only just enough means nothing is lent. Nothing is lent either while a pilot is counted at all the
+room, before it is cut to its use. `fairness_small_fraction` of the oldest job's own need is
 kept back, as outside use moves. The amount is worked out again each cycle from the room as it is, so jobs let in use
 it up; the small share above still applies when nothing is left to lend, and can use part of what is kept back. The
 oldest job can still be delayed when projected ends come in another order, or when outside use or the growth of a
-running job (Resizing, below) takes more than is kept back. CPU, disks and GPUs are not lent.
+running job (Resizing, below) takes more than is kept back, or when it could have started on the part a running job
+gives up as it is cut to a smaller size. CPU, disks and GPUs are not lent.
 
 While the GPUs the oldest job is short on are not expected within `fairness_gpu_ahead_min` (from the projected ends of
 the running jobs on them), or no time is known, only those GPUs are kept for it: RAM, CPU or a disk kept for hours

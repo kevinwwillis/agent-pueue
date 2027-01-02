@@ -2831,9 +2831,11 @@ def _spare_ram(settings, q, lack, running, now):
     RAM free. 0 when no set of them frees enough."""
     if "ram" not in lack:
         return 0
-    dated = sorted((end, frees.get("ram") or 0) for end, frees, _ in running if end and end > now)
+    ends = [end for end, _, _ in running]  # of jobs due at the same moment, either may end first
+    dated = sorted((end, frees.get("ram") or 0) for end, frees, _ in running
+                   if end and end > now and ends.count(end) == 1)
     sums, best = {0}, math.inf  # sums: what sets of the others free, while that is not enough
-    for n in [frees.get("ram") or 0 for end, frees, _ in running if not end or end <= now]:
+    for n in [frees.get("ram") or 0 for end, frees, _ in running if not end or end <= now or ends.count(end) > 1]:
         more = {x + n for x in sums}
         best = min([best] + [x for x in more if x >= lack["ram"]])
         sums |= {x for x in more if x < lack["ram"]}
@@ -4526,7 +4528,10 @@ class Loop:
                             continue  # those cards are kept already
                     else:
                         closed = True
-                    spare = {"ram": _spare_ram(self.s, q, short, ending, now)}
+                    # a pilot counted at the whole room is cut to its use within minutes, which frees part of it only
+                    whole = any(p.get("pilot") and not p.get("memory_high") for p in queue
+                                if p.get("state") == "released")
+                    spare = {"ram": 0 if whole else _spare_ram(self.s, q, short, ending, now)}
                     if q.get("fair_base") is None:
                         q["fair_base"], q["fair_base_at"] = {}, time.time()
                     base = q["fair_base"]

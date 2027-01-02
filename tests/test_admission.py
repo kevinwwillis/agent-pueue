@@ -3149,6 +3149,7 @@ class LoopTests(Base):
                 ([(200.0, 6), (300.0, 2)], 4.4),     # the later one ends second
                 ([(200.0, 6), (None, 2)], 0.4),      # it may end first, and then frees 1 GB too much only
                 ([(200.0, 6), (90.0, 2)], 0.4),      # past its projected end: the same
+                ([(200.0, 2), (200.0, 6)], 0.4),     # due at the same moment: either may end first
                 ([(200.0, 0.5), (300.0, 6)], 4.9), ([(None, 0.5), (300.0, 6)], 4.4),
                 ([(None, 0.5), (None, 0.5), (None, 6)], 0), ([(200.0, 0.5)], 0), ([], 0)):
             with self.subTest(running=running):
@@ -3156,6 +3157,36 @@ class LoopTests(Base):
         self.assertEqual(spare([(200.0, 6)], lack={"cpu": 1}), 0)
         self.assertAlmostEqual(spare([(200.0, 6)], ram=8 * GB), 3.8, places=5)  # kept back: a tenth of its need
         self.assertEqual(spare([(None, 0.01 + i * 1e-9 * 2 ** i) for i in range(30)], lack={"ram": 50 * GB}), 0)
+
+    def test_no_ram_is_lent_while_a_pilot_is_counted_at_the_whole_room(self):
+        now = [time.time()]
+        self.host.set(avail=31 * GB)
+        loop = self.loop(clock=lambda: now[0])
+        first = self.submit_sized("sleep 60", cpus=1, ram=16 * GB)  # 24 GB with its limit: 6 GB left
+        self.addCleanup(lambda: self.job("kill", "local", str(first["data"]["id"])))
+        self.assertTrue(self.cycles(loop, lambda: self.status(first["data"]["id"]) == "Running"))
+        big = self.submit_sized("echo big", cpus=1, ram=6 * GB)  # lacks 3 GB; 21 GB are left over
+        self.addCleanup(lambda: self.drop(big["data"]["id"]))
+        now[0] += 120
+        release, cut = loop._release, [None]
+
+        def as_pilot(con, at, queue, *rest):
+            for q in queue:
+                if q["token"] == first["data"]["token"]:
+                    q.update(pilot=True, memory_high=cut[0])
+            return release(con, at, queue, *rest)
+        loop._release = as_pilot
+        younger = self.submit_sized("sleep 1", cpus=1, ram=2 * GB)
+        self.addCleanup(lambda: self.drop(younger["data"]["id"]))
+        for _ in range(3):
+            self.host.tick()
+            loop.cycle()
+        self.assertEqual(self.status(younger["data"]["id"]), "Stashed")
+        self.assertEqual([f["spare"]["ram"] for f in self.fairness()], [0])
+        cut[0] = 20 * GB  # cut to its use: from here it frees its room when it ends
+        with open(os.path.join(loop.scopes_now[first["data"]["token"]], "job", "memory.high"), "w") as f:
+            f.write(str(cut[0]))
+        self.assertTrue(self.cycles(loop, lambda: self.status(younger["data"]["id"]) == "Done"))
 
     def test_the_fairness_pass_of_a_job_counted_at_no_gpu_memory(self):
         q = {"size": {"cpus": 1, "ram": GB}}
